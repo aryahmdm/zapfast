@@ -1,0 +1,39 @@
+name: Custom Windows Build
+
+on:
+  push:
+    branches: [custom-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run targeted unit tests
+        run: |
+          cargo test --locked --lib a_narrow_window
+          cargo test --locked --lib two_finger_swipe_right_closes_open_chat
+          cargo test --locked --lib header_fits
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Upload zapfast.exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: zapfast-windows-custom-build
+          path: target/release/zapfast.exe
+          retention-days: 14
