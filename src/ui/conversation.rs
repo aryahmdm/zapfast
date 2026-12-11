@@ -3091,6 +3091,69 @@ const STICKY_DATE_HOLD: f64 = 1.0;
 /// How long the sticky date takes to fade out.
 const STICKY_DATE_FADE: f32 = 0.25;
 
+/// Paints a floating circular back indicator emerging from the left edge of
+/// the chat messages pane as the user performs a two-finger swipe right.
+/// Reaches full highlight (`armed == true`) at the trigger end, signalling
+/// that releasing the gesture will return to the chat list.
+fn swipe_back_indicator(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    rect: Rect,
+    progress: f32,
+    armed: bool,
+) {
+    const RADIUS: f32 = 24.0;
+    let progress = progress.clamp(0.0, 1.0);
+    // Ease out so the circle slides out smoothly from behind the left edge.
+    let eased = 1.0 - (1.0 - progress).powi(2);
+    let alpha = (eased * 1.15).clamp(0.0, 1.0);
+    let start_x = rect.left() - RADIUS;
+    let end_x = rect.left() + 14.0;
+    let center = pos2(start_x + (end_x - start_x) * eased, rect.center().y);
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let painter = ui.painter();
+        if armed {
+            // Soft accent halo + filled accent disc when armed at the trigger end.
+            painter.circle_filled(
+                center,
+                RADIUS + 5.0,
+                palette.accent.gamma_multiply(0.22 * alpha),
+            );
+            painter.circle_filled(center, RADIUS, palette.accent.gamma_multiply(0.96 * alpha));
+            let icon_rect = Rect::from_center_size(center, Vec2::splat(20.0));
+            theme::paint_icon(
+                ui,
+                Icon::ArrowLeft,
+                icon_rect,
+                20.0,
+                palette.on_accent.gamma_multiply(alpha),
+            );
+        } else {
+            painter.circle_filled(
+                center,
+                RADIUS + 2.0,
+                palette.shadow.gamma_multiply(0.18 * alpha),
+            );
+            painter.circle_filled(center, RADIUS, palette.surface.gamma_multiply(0.95 * alpha));
+            painter.circle_stroke(
+                center,
+                RADIUS,
+                Stroke::new(1.0, palette.outline.gamma_multiply(0.55 * alpha)),
+            );
+            let icon_rect = Rect::from_center_size(center, Vec2::splat(18.0));
+            theme::paint_icon(
+                ui,
+                Icon::ArrowLeft,
+                icon_rect,
+                18.0,
+                palette.text.gamma_multiply(0.45 + 0.45 * alpha),
+            );
+        }
+    });
+}
+
 /// Keeps the first visible message's date at the top of the transcript once
 /// its day separator has scrolled away, while the reader scrolls: it fades
 /// out a moment after the transcript stops moving, as on the phone.
@@ -4514,6 +4577,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         }
     });
     sticky_date(ui, &palette, app.locale, chat, &output, visible_day);
+    let (swipe_progress, swipe_armed) = app.swipe_back.indicator();
+    if swipe_progress > 0.001 {
+        swipe_back_indicator(ui, &palette, output.inner_rect, swipe_progress, swipe_armed);
+    }
     let at_bottom = output.state.clamped_offset().y + output.inner_rect.height()
         >= output.content_size.y - 24.0;
     ui.ctx().data_mut(|data| {

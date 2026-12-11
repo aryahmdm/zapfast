@@ -47,9 +47,15 @@ pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 /// input clock (`InputState::time`), not on the wall clock, so a slow frame
 /// is not taken for a pause and tests can run it at their pace.
 const SCROLL_GESTURE_GAP: f64 = 0.15;
-/// Horizontal travel, in points, of a two-finger swipe right before it closes
-/// the open chat.
-const SWIPE_BACK_THRESHOLD: f32 = 110.0;
+/// Horizontal travel, in points, of a two-finger swipe right to reach the
+/// armed back-trigger threshold (released past this point closes the chat).
+const SWIPE_BACK_THRESHOLD: f32 = 140.0;
+/// Maximum rubber-band travel beyond the trigger threshold so pulling back
+/// left feels responsive.
+const SWIPE_BACK_MAX_TRAVEL: f32 = SWIPE_BACK_THRESHOLD * 1.15;
+/// Duration, in seconds, for the swipe-back indicator to retract when a swipe
+/// is released before reaching the trigger threshold.
+const SWIPE_BACK_RETRACT_SECONDS: f32 = 0.16;
 /// Points per scroll line when a platform reports touchpad horizontal scroll
 /// in lines (such as Windows Precision Touchpad via `WM_MOUSEHWHEEL`).
 const SWIPE_BACK_LINE_POINTS: f32 = 40.0;
@@ -190,25 +196,34 @@ impl ScrollRoute {
     }
 }
 
-/// Detects a two-finger horizontal swipe right over the open chat's messages
-/// area and returns to the chat list (`Action::CloseChat`). Works across
-/// Windows (Precision Touchpad line deltas), macOS, and Linux (point deltas)
-/// while ignoring vertical scroll, left swipes, modified wheel input, and
-/// horizontal scroll areas such as interactive carousels.
+/// Interactive two-finger horizontal swipe-right back detector over the open
+/// chat's messages area. As the user swipes right, `progress()` grows from
+/// `0.0` to `1.0` to drive the floating left-edge back indicator; reaching the
+/// end arms the trigger (`armed() == true`), and releasing the gesture while
+/// armed closes the chat (`Action::CloseChat`). Pulling back left or releasing
+/// early cancels the gesture and smoothly retracts the indicator. Works across
+/// Windows (Precision Touchpad line deltas), macOS, and Linux (point deltas).
 #[derive(Default)]
 pub struct SwipeBack {
     /// Whether the current gesture started over the messages pane and outside
     /// any horizontal scroll area.
     eligible: bool,
-    /// Set once the gesture turns vertical, swipes left, or already triggered,
-    /// so momentum or drift cannot fire it later in the same gesture.
-    done: bool,
-    /// Accumulated horizontal travel in points (positive = swipe right).
+    /// Set if the gesture began vertically or swiped left from rest, locking
+    /// it out until the fingers lift or pause.
+    cancelled: bool,
+    /// Accumulated horizontal travel in points (`0.0..=SWIPE_BACK_MAX_TRAVEL`).
     dx: f32,
-    /// Accumulated absolute vertical travel in points.
+    /// Accumulated absolute vertical travel in points while deciding axis.
     dy: f32,
+    /// Smoothed visual progress (`0.0..=1.0`) for the left-edge indicator,
+    /// including its retract animation after an early release.
+    display: f32,
+    /// Whether the gesture currently sits at or past the trigger threshold.
+    armed: bool,
     /// When the gesture last received wheel input, in egui input time.
     last_input: Option<f64>,
+    /// Previous frame's egui input time, for smooth retract animation.
+    last_frame: Option<f64>,
     /// Whether the fingers lifted (`TouchPhase::End | Cancel`).
     lifted: bool,
 }
@@ -216,15 +231,24 @@ pub struct SwipeBack {
 impl SwipeBack {
     fn reset(&mut self) {
         self.eligible = false;
-        self.done = false;
+        self.cancelled = false;
         self.dx = 0.0;
         self.dy = 0.0;
+        self.display = 0.0;
+        self.armed = false;
         self.last_input = None;
         self.lifted = false;
     }
 
+    /// Visual state for the left-edge back indicator: `(progress, armed)` where
+    /// `progress` is in `0.0..=1.0` and `armed` is true once the gesture has
+    /// reached the trigger end.
+    pub fn indicator(&self) -> (f32, bool) {
+        (self.display, self.armed)
+    }
+
     /// Advances the detector with this frame's wheel events and returns `true`
-    /// on the frame the gesture crosses the back threshold.
+    /// when a gesture that reached the trigger end is released.
     fn update(
         &mut self,
         ctx: &egui::Context,
@@ -233,6 +257,12 @@ impl SwipeBack {
         pointer: Option<egui::Pos2>,
     ) -> bool {
         let now = ctx.input(|input| input.time);
+        let dt = self
+            .last_frame
+            .map(|prev| (now - prev).clamp(0.0, 0.1) as f32)
+            .unwrap_or(0.0);
+        self.last_frame = Some(now);
+
         let (frame_delta, started, lifted) = ctx.input(|input| {
             input.events.iter().fold(
                 (egui::Vec2::ZERO, false, false),
@@ -268,39 +298,85 @@ impl SwipeBack {
             .last_input
             .is_some_and(|at| now - at < SCROLL_GESTURE_GAP);
         let mut triggered = false;
+
         if moved {
             if started || self.lifted || !recent {
                 let over_horizontal = pointer
                     .is_some_and(|pos| horizontal_rects.iter().any(|rect| rect.contains(pos)));
                 self.eligible = over_messages && !over_horizontal;
-                self.done = false;
+                self.cancelled = false;
                 self.dx = 0.0;
                 self.dy = 0.0;
+                self.armed = false;
             }
             self.last_input = Some(now);
             self.lifted = false;
-            if self.eligible && !self.done {
-                self.dx += frame_delta.x;
-                self.dy += frame_delta.y.abs();
-                if self.dx < -12.0
-                    || (self.dy > 20.0 && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs())
-                {
-                    self.done = true;
-                } else if self.dx >= SWIPE_BACK_THRESHOLD
-                    && self.dx >= self.dy * SWIPE_BACK_AXIS_RATIO
-                {
-                    self.done = true;
-                    triggered = true;
+            if self.eligible && !self.cancelled {
+                // Swiping left from rest cancels the gesture immediately; once
+                // pulled right, moving left scrubs the indicator back smoothly.
+                if self.dx == 0.0 && frame_delta.x < 0.0 {
+                    self.cancelled = true;
+                } else {
+                    self.dx = (self.dx + frame_delta.x).clamp(0.0, SWIPE_BACK_MAX_TRAVEL);
+                    self.dy += frame_delta.y.abs();
+                    if self.dx < 24.0
+                        && self.dy > 16.0
+                        && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs()
+                    {
+                        self.cancelled = true;
+                        self.dx = 0.0;
+                        self.armed = false;
+                    } else {
+                        self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
+                    }
                 }
             }
         }
+
+        // Release happens either on explicit TouchPhase::End/Cancel or after a
+        // short pause (SCROLL_GESTURE_GAP) for platforms like Windows Precision
+        // Touchpad that do not always emit TouchPhase::End.
+        let ended_now = self.eligible && !self.cancelled && (lifted || (!moved && !recent));
+        if ended_now {
+            if self.armed {
+                triggered = true;
+                self.reset();
+                return true;
+            }
+            self.eligible = false;
+            self.dx = 0.0;
+            self.dy = 0.0;
+            self.armed = false;
+        }
+
         self.lifted |= lifted;
         if !moved && !recent {
             self.eligible = false;
-            self.done = false;
+            self.cancelled = false;
             self.dx = 0.0;
             self.dy = 0.0;
+            self.armed = false;
         }
+
+        // Drive visual progress: direct 1:1 tracking while swiping, smooth
+        // retract back to 0 when cancelled or released early.
+        if self.eligible && !self.cancelled && self.dx > 0.0 {
+            self.display = (self.dx / SWIPE_BACK_THRESHOLD).clamp(0.0, 1.0);
+            // Wake up after SCROLL_GESTURE_GAP so a silent finger lift on
+            // Windows still completes the release or retract animation.
+            ctx.request_repaint_after(Duration::from_secs_f64(SCROLL_GESTURE_GAP));
+        } else if self.display > 0.0 {
+            let step = if dt > 0.0 {
+                dt / SWIPE_BACK_RETRACT_SECONDS
+            } else {
+                0.0
+            };
+            self.display = (self.display - step).max(0.0);
+            if self.display > 0.0 {
+                ctx.request_repaint();
+            }
+        }
+
         triggered
     }
 }
@@ -17544,7 +17620,8 @@ mod tests {
         // Prime placed rects.
         run(&mut app, 0.0, egui::pos2(500.0, 100.0), vec![], false);
 
-        // 1. Point-based two-finger swipe right over messages triggers CloseChat.
+        // 1. Point-based two-finger swipe right arms at threshold, does NOT
+        // close mid-swipe, and triggers CloseChat on release (TouchPhase::End).
         app.actions.clear();
         for i in 0..4 {
             let phase = if i == 0 {
@@ -17558,25 +17635,25 @@ mod tests {
                 egui::pos2(500.0, 100.0),
                 vec![wheel(
                     egui::MouseWheelUnit::Point,
-                    egui::vec2(35.0, 0.0),
+                    egui::vec2(40.0, 0.0),
                     egui::Modifiers::NONE,
                     phase,
                 )],
                 false,
             );
         }
+        let (progress, armed) = app.swipe_back.indicator();
         assert!(
-            app.actions
-                .iter()
-                .any(|action| matches!(action, Action::CloseChat)),
-            "point-based swipe right closes the chat: {:?}",
-            app.actions
+            (progress - 1.0).abs() < 0.01 && armed,
+            "armed at trigger end"
         );
-
-        // End gesture and wait for gap.
+        assert!(
+            app.actions.is_empty(),
+            "must not close before releasing the swipe"
+        );
         run(
             &mut app,
-            1.0,
+            0.6,
             egui::pos2(500.0, 100.0),
             vec![wheel(
                 egui::MouseWheelUnit::Point,
@@ -17586,8 +17663,76 @@ mod tests {
             )],
             false,
         );
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::CloseChat)),
+            "releasing armed swipe right closes the chat: {:?}",
+            app.actions
+        );
 
-        // 2. Line-based swipe right (Windows Precision Touchpad) triggers CloseChat.
+        // 1b. Pulling past threshold then scrubbing back left before release
+        // disarms and retracts without closing the chat.
+        app.actions.clear();
+        for i in 0..4 {
+            run(
+                &mut app,
+                1.2 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(40.0, 0.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(app.swipe_back.indicator().1, "armed before pullback");
+        run(
+            &mut app,
+            1.28,
+            egui::pos2(500.0, 100.0),
+            vec![wheel(
+                egui::MouseWheelUnit::Point,
+                egui::vec2(-80.0, 0.0),
+                egui::Modifiers::NONE,
+                egui::TouchPhase::Move,
+            )],
+            false,
+        );
+        let (pulled_back, still_armed) = app.swipe_back.indicator();
+        assert!(pulled_back > 0.0 && pulled_back < 1.0 && !still_armed);
+        run(
+            &mut app,
+            1.30,
+            egui::pos2(500.0, 100.0),
+            vec![wheel(
+                egui::MouseWheelUnit::Point,
+                egui::Vec2::ZERO,
+                egui::Modifiers::NONE,
+                egui::TouchPhase::End,
+            )],
+            false,
+        );
+        assert!(
+            app.actions.is_empty(),
+            "releasing after pulling back must not close chat"
+        );
+        // Retracts smoothly back to 0 over subsequent frames.
+        for step in 1..=15 {
+            run(
+                &mut app,
+                1.30 + f64::from(step) * 0.02,
+                egui::pos2(500.0, 100.0),
+                vec![],
+                false,
+            );
+        }
+        assert_eq!(app.swipe_back.indicator(), (0.0, false));
+
+        // 2. Line-based swipe right (Windows Precision Touchpad, no
+        // TouchPhase::End) triggers CloseChat after the gesture pause.
         app.actions.clear();
         for i in 0..4 {
             run(
@@ -17596,18 +17741,21 @@ mod tests {
                 egui::pos2(500.0, 100.0),
                 vec![wheel(
                     egui::MouseWheelUnit::Line,
-                    egui::vec2(0.8, 0.0),
+                    egui::vec2(1.0, 0.0),
                     egui::Modifiers::NONE,
                     egui::TouchPhase::Move,
                 )],
                 false,
             );
         }
+        assert!(app.swipe_back.indicator().1, "line swipe arms at threshold");
+        assert!(app.actions.is_empty(), "waits for release/pause");
+        run(&mut app, 2.3, egui::pos2(500.0, 100.0), vec![], false);
         assert!(
             app.actions
                 .iter()
                 .any(|action| matches!(action, Action::CloseChat)),
-            "line-based swipe right closes the chat: {:?}",
+            "line-based swipe right closes the chat after pause: {:?}",
             app.actions
         );
 
