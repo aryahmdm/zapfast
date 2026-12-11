@@ -47,6 +47,15 @@ pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 /// input clock (`InputState::time`), not on the wall clock, so a slow frame
 /// is not taken for a pause and tests can run it at their pace.
 const SCROLL_GESTURE_GAP: f64 = 0.15;
+/// Horizontal travel, in points, of a two-finger swipe right before it closes
+/// the open chat.
+const SWIPE_BACK_THRESHOLD: f32 = 110.0;
+/// Points per scroll line when a platform reports touchpad horizontal scroll
+/// in lines (such as Windows Precision Touchpad via `WM_MOUSEHWHEEL`).
+const SWIPE_BACK_LINE_POINTS: f32 = 40.0;
+/// Horizontal travel must exceed vertical travel by this factor so diagonal
+/// vertical scrolling never triggers a back navigation.
+const SWIPE_BACK_AXIS_RATIO: f32 = 2.0;
 /// How long a finished call's outcome stays on screen before the surface goes away, about what
 /// WhatsApp's own clients show "Call ended" for. A call the reader hung up or declined here goes at
 /// once instead: they know how it ended.
@@ -163,6 +172,150 @@ impl ScrollRoute {
             }
         }
     }
+
+    /// Which pane, if any, is directly under the pointer on the background
+    /// layer (excluding menus, popups, and dialogs).
+    fn pane_under(&self, ctx: &egui::Context) -> Option<(ScrollPane, egui::Pos2)> {
+        let pos = ctx.input(|input| input.pointer.hover_pos())?;
+        if ctx
+            .layer_id_at(pos)
+            .is_some_and(|layer| layer.order != egui::Order::Background)
+        {
+            return None;
+        }
+        self.placed
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|(pane, _)| (*pane, pos))
+    }
+}
+
+/// Detects a two-finger horizontal swipe right over the open chat's messages
+/// area and returns to the chat list (`Action::CloseChat`). Works across
+/// Windows (Precision Touchpad line deltas), macOS, and Linux (point deltas)
+/// while ignoring vertical scroll, left swipes, modified wheel input, and
+/// horizontal scroll areas such as interactive carousels.
+#[derive(Default)]
+pub struct SwipeBack {
+    /// Whether the current gesture started over the messages pane and outside
+    /// any horizontal scroll area.
+    eligible: bool,
+    /// Set once the gesture turns vertical, swipes left, or already triggered,
+    /// so momentum or drift cannot fire it later in the same gesture.
+    done: bool,
+    /// Accumulated horizontal travel in points (positive = swipe right).
+    dx: f32,
+    /// Accumulated absolute vertical travel in points.
+    dy: f32,
+    /// When the gesture last received wheel input, in egui input time.
+    last_input: Option<f64>,
+    /// Whether the fingers lifted (`TouchPhase::End | Cancel`).
+    lifted: bool,
+}
+
+impl SwipeBack {
+    fn reset(&mut self) {
+        self.eligible = false;
+        self.done = false;
+        self.dx = 0.0;
+        self.dy = 0.0;
+        self.last_input = None;
+        self.lifted = false;
+    }
+
+    /// Advances the detector with this frame's wheel events and returns `true`
+    /// on the frame the gesture crosses the back threshold.
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        over_messages: bool,
+        horizontal_rects: &[egui::Rect],
+        pointer: Option<egui::Pos2>,
+    ) -> bool {
+        let now = ctx.input(|input| input.time);
+        let (frame_delta, started, lifted) = ctx.input(|input| {
+            input.events.iter().fold(
+                (egui::Vec2::ZERO, false, false),
+                |(acc, started, lifted), event| match event {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        phase,
+                        ..
+                    } if !modifiers.any() => {
+                        let pts = match unit {
+                            egui::MouseWheelUnit::Point => *delta,
+                            egui::MouseWheelUnit::Line => *delta * SWIPE_BACK_LINE_POINTS,
+                            egui::MouseWheelUnit::Page => egui::Vec2::ZERO,
+                        };
+                        (
+                            acc + pts,
+                            started || matches!(phase, egui::TouchPhase::Start),
+                            lifted
+                                || matches!(
+                                    phase,
+                                    egui::TouchPhase::End | egui::TouchPhase::Cancel
+                                ),
+                        )
+                    }
+                    _ => (acc, started, lifted),
+                },
+            )
+        });
+        let moved = frame_delta != egui::Vec2::ZERO;
+        let recent = self
+            .last_input
+            .is_some_and(|at| now - at < SCROLL_GESTURE_GAP);
+        let mut triggered = false;
+        if moved {
+            if started || self.lifted || !recent {
+                let over_horizontal = pointer
+                    .is_some_and(|pos| horizontal_rects.iter().any(|rect| rect.contains(pos)));
+                self.eligible = over_messages && !over_horizontal;
+                self.done = false;
+                self.dx = 0.0;
+                self.dy = 0.0;
+            }
+            self.last_input = Some(now);
+            self.lifted = false;
+            if self.eligible && !self.done {
+                self.dx += frame_delta.x;
+                self.dy += frame_delta.y.abs();
+                if self.dx < -12.0
+                    || (self.dy > 20.0 && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs())
+                {
+                    self.done = true;
+                } else if self.dx >= SWIPE_BACK_THRESHOLD
+                    && self.dx >= self.dy * SWIPE_BACK_AXIS_RATIO
+                {
+                    self.done = true;
+                    triggered = true;
+                }
+            }
+        }
+        self.lifted |= lifted;
+        if !moved && !recent {
+            self.eligible = false;
+            self.done = false;
+            self.dx = 0.0;
+            self.dy = 0.0;
+        }
+        triggered
+    }
+}
+
+/// Records a horizontal scroll area laid out inside the open chat so a
+/// horizontal trackpad swipe over it scrolls it instead of closing the chat.
+pub(crate) fn record_horizontal_scroll_rect(ctx: &egui::Context, rect: egui::Rect) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<egui::Rect>>(horizontal_scroll_rects_id())
+            .push(rect);
+    });
+}
+
+fn horizontal_scroll_rects_id() -> egui::Id {
+    egui::Id::unique("chat-horizontal-scroll-rects")
 }
 /// Delay after the last keystroke before clearing typing state.
 const COMPOSING_TIMEOUT: Duration = Duration::from_secs(4);
@@ -805,6 +958,8 @@ pub struct App {
     pub(crate) scrolling: fastframe_scroll::Scrolling,
     /// Keeps a scroll gesture with the pane it began over.
     pub scroll_route: ScrollRoute,
+    /// Detects two-finger horizontal swipe right in a chat to close it.
+    pub swipe_back: SwipeBack,
 
     pub page: Page,
     pub dialog: Option<Dialog>,
@@ -1801,6 +1956,7 @@ impl App {
             picture_texture: None,
             scrolling: fastframe_scroll::Scrolling::default(),
             scroll_route: ScrollRoute::default(),
+            swipe_back: SwipeBack::default(),
             page: Page::Chats,
             dialog: None,
             nav_history: History::default(),
@@ -13178,6 +13334,32 @@ impl App {
         });
         let gliding = self.scrolling.gliding();
         self.scroll_route.route(ctx, moved, lifted, gliding);
+        let horizontal_rects = ctx.data_mut(|data| {
+            std::mem::take(
+                data.get_temp_mut_or_default::<Vec<egui::Rect>>(horizontal_scroll_rects_id()),
+            )
+        });
+        let can_swipe_back = self.open_chat.is_some()
+            && self.chat_view()
+            && self.dialog.is_none()
+            && self.image_preview.is_none()
+            && self.camera.is_none()
+            && self.sticker_preview.is_none()
+            && self.picture_edit.is_none()
+            && self.picture_inspecting.is_none();
+        if !can_swipe_back {
+            self.swipe_back.reset();
+            return;
+        }
+        let under = self.scroll_route.pane_under(ctx);
+        let over_messages = matches!(under, Some((ScrollPane::Messages, _)));
+        let pointer = under.map(|(_, pos)| pos);
+        if self
+            .swipe_back
+            .update(ctx, over_messages, &horizontal_rects, pointer)
+        {
+            self.actions.push(Action::CloseChat);
+        }
     }
 
     pub fn save_state(&mut self) {
@@ -17305,6 +17487,230 @@ mod tests {
         assert!(!app.scrolling.gliding(), "the glide stops");
         run(&mut app, time + 1.0, egui::Vec2::ZERO);
         assert_eq!(app.scroll_route.owner, None, "the next gesture picks");
+    }
+
+    /// A two-finger swipe right over the messages area closes the open chat,
+    /// across both point-based (macOS/Linux) and line-based (Windows touchpad)
+    /// horizontal wheel deltas, while ignoring vertical scrolling, left swipes,
+    /// modified wheel events, the chat list, and horizontal carousels.
+    #[test]
+    fn two_finger_swipe_right_closes_open_chat_and_ignores_other_scrolls() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let chat_id: ChatId = "alice@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat_id.clone(), "Alice".into()));
+        app.open_chat = Some(chat_id.clone());
+
+        let chats_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 600.0));
+        let messages_rect =
+            egui::Rect::from_min_max(egui::pos2(300.0, 0.0), egui::pos2(900.0, 600.0));
+        let carousel_rect =
+            egui::Rect::from_min_max(egui::pos2(400.0, 200.0), egui::pos2(700.0, 350.0));
+
+        let run = |app: &mut App,
+                   time: f64,
+                   pos: egui::Pos2,
+                   events: Vec<egui::Event>,
+                   with_carousel: bool| {
+            app.scroll_route.place(ScrollPane::Chats, chats_rect);
+            app.scroll_route.place(ScrollPane::Messages, messages_rect);
+            if with_carousel {
+                record_horizontal_scroll_rect(&ctx, carousel_rect);
+            }
+            let mut all_events = vec![egui::Event::PointerMoved(pos)];
+            all_events.extend(events);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    events: all_events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.route_scroll(&ctx);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        let wheel = |unit, delta, modifiers, phase| egui::Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+            phase,
+            source: egui::MouseWheelSource::Unknown,
+        };
+
+        // Prime placed rects.
+        run(&mut app, 0.0, egui::pos2(500.0, 100.0), vec![], false);
+
+        // 1. Point-based two-finger swipe right over messages triggers CloseChat.
+        app.actions.clear();
+        for i in 0..4 {
+            let phase = if i == 0 {
+                egui::TouchPhase::Start
+            } else {
+                egui::TouchPhase::Move
+            };
+            run(
+                &mut app,
+                0.5 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(35.0, 0.0),
+                    egui::Modifiers::NONE,
+                    phase,
+                )],
+                false,
+            );
+        }
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::CloseChat)),
+            "point-based swipe right closes the chat: {:?}",
+            app.actions
+        );
+
+        // End gesture and wait for gap.
+        run(
+            &mut app,
+            1.0,
+            egui::pos2(500.0, 100.0),
+            vec![wheel(
+                egui::MouseWheelUnit::Point,
+                egui::Vec2::ZERO,
+                egui::Modifiers::NONE,
+                egui::TouchPhase::End,
+            )],
+            false,
+        );
+
+        // 2. Line-based swipe right (Windows Precision Touchpad) triggers CloseChat.
+        app.actions.clear();
+        for i in 0..4 {
+            run(
+                &mut app,
+                2.0 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Line,
+                    egui::vec2(0.8, 0.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(
+            app.actions
+                .iter()
+                .any(|action| matches!(action, Action::CloseChat)),
+            "line-based swipe right closes the chat: {:?}",
+            app.actions
+        );
+
+        // 3. Swipe left does NOT close the chat.
+        app.actions.clear();
+        for i in 0..5 {
+            run(
+                &mut app,
+                3.0 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(-40.0, 0.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(app.actions.is_empty(), "swipe left must not close chat");
+
+        // 4. Vertical scroll with slight rightward drift does NOT close the chat.
+        app.actions.clear();
+        for i in 0..5 {
+            run(
+                &mut app,
+                4.0 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(30.0, 45.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(
+            app.actions.is_empty(),
+            "diagonal vertical scroll must not close chat"
+        );
+
+        // 5. Shift+scroll does NOT close the chat.
+        app.actions.clear();
+        for i in 0..4 {
+            run(
+                &mut app,
+                5.0 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(40.0, 0.0),
+                    egui::Modifiers::SHIFT,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(app.actions.is_empty(), "modified wheel must not close chat");
+
+        // 6. Swipe right over the chat list does NOT close the chat.
+        app.actions.clear();
+        for i in 0..4 {
+            run(
+                &mut app,
+                6.0 + f64::from(i) * 0.016,
+                egui::pos2(100.0, 100.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(40.0, 0.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                false,
+            );
+        }
+        assert!(
+            app.actions.is_empty(),
+            "swipe over chat list must not close chat"
+        );
+
+        // 7. Swipe right over a horizontal carousel does NOT close the chat.
+        app.actions.clear();
+        // Prime carousel rect on the previous frame.
+        run(&mut app, 6.8, egui::pos2(500.0, 250.0), vec![], true);
+        for i in 0..4 {
+            run(
+                &mut app,
+                7.0 + f64::from(i) * 0.016,
+                egui::pos2(500.0, 250.0),
+                vec![wheel(
+                    egui::MouseWheelUnit::Point,
+                    egui::vec2(40.0, 0.0),
+                    egui::Modifiers::NONE,
+                    egui::TouchPhase::Move,
+                )],
+                true,
+            );
+        }
+        assert!(
+            app.actions.is_empty(),
+            "swipe over carousel must not close chat"
+        );
     }
 
     /// The chat a link asked for can refuse to open: a locked chat outside
