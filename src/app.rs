@@ -56,8 +56,11 @@ const SWIPE_BACK_FLICK_MIN_DX: f32 = 50.0;
 /// Minimum rightward velocity (points/sec) at finger lift for a fast flick.
 const SWIPE_BACK_FLICK_VELOCITY: f32 = 300.0;
 /// Maximum rubber-band travel beyond the trigger threshold so pulling back
-/// left feels responsive.
-const SWIPE_BACK_MAX_TRAVEL: f32 = SWIPE_BACK_THRESHOLD * 1.15;
+/// left feels responsive while giving a gentle springy feel at the trigger end.
+const SWIPE_BACK_MAX_TRAVEL: f32 = SWIPE_BACK_THRESHOLD * 1.25;
+/// Initial movement (in points) before deciding whether a two-finger gesture
+/// is horizontal swipe-back or vertical scroll / left swipe.
+const SWIPE_BACK_DEADZONE: f32 = 6.0;
 /// Duration, in seconds, for the swipe-back indicator to retract when a swipe
 /// is released before reaching the trigger threshold.
 const SWIPE_BACK_RETRACT_SECONDS: f32 = 0.16;
@@ -70,9 +73,9 @@ const SWIPE_BACK_FALLBACK_GAP: f64 = 0.45;
 /// Points per scroll line when a platform reports touchpad horizontal scroll
 /// in lines (such as Windows Precision Touchpad via `WM_MOUSEHWHEEL`).
 const SWIPE_BACK_LINE_POINTS: f32 = 40.0;
-/// Horizontal travel must exceed vertical travel by this factor so diagonal
-/// vertical scrolling never triggers a back navigation.
-const SWIPE_BACK_AXIS_RATIO: f32 = 2.0;
+/// Initial horizontal travel must exceed vertical travel by this factor to
+/// engage horizontal swipe-back rather than vertical scrolling.
+const SWIPE_BACK_AXIS_RATIO: f32 = 1.5;
 /// How long a finished call's outcome stays on screen before the surface goes away, about what
 /// WhatsApp's own clients show "Call ended" for. A call the reader hung up or declined here goes at
 /// once instead: they know how it ended.
@@ -207,12 +210,24 @@ impl ScrollRoute {
     }
 }
 
+/// Initial axis classification for a two-finger gesture. Once locked onto
+/// `Horizontal`, the user can freely scrub right, pull all the way back to 0,
+/// and swipe right again as many times as they like without lifting fingers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SwipeAxis {
+    #[default]
+    Undecided,
+    Horizontal,
+    LockedOut,
+}
+
 /// Interactive two-finger horizontal swipe-right back detector over the open
 /// chat's messages area. As the user swipes right, `indicator()` smoothly
 /// drives the floating left-edge back circle; reaching the end arms the trigger
 /// and releasing while armed (or performing a crisp fast rightward flick)
 /// closes the chat (`Action::CloseChat`). Holding fingers still keeps the
-/// gesture alive indefinitely, and pulling back left cancels cleanly.
+/// gesture alive indefinitely, and pulling back left — even all the way to 0
+/// and back right again — stays fluid until fingers lift.
 ///
 /// On Windows, consumes a direct 120 Hz Precision Touchpad HID two-finger pan
 /// stream (`src/touchpad.rs`) so there is no `WM_MOUSEHWHEEL` recognition lag
@@ -223,17 +238,19 @@ pub struct SwipeBack {
     /// Whether the current gesture started over the messages pane and outside
     /// any horizontal scroll area.
     eligible: bool,
-    /// Set if the gesture began vertically or swiped left from rest, locking
-    /// it out until the fingers lift.
-    cancelled: bool,
-    /// Accumulated horizontal travel in points (`0.0..=SWIPE_BACK_MAX_TRAVEL`).
+    /// Initial axis classification for this gesture.
+    axis: SwipeAxis,
+    /// Raw initial movement while `axis == SwipeAxis::Undecided`.
+    init_x: f32,
+    init_y: f32,
+    /// Accumulated horizontal travel in points (`0.0..=SWIPE_BACK_MAX_TRAVEL`)
+    /// once `axis == SwipeAxis::Horizontal`.
     dx: f32,
-    /// Accumulated absolute vertical travel in points while deciding axis.
-    dy: f32,
     /// Smoothed rightward horizontal velocity (points/sec) for fast-flick
     /// detection on lift. Decays toward zero while fingers are held still.
     recent_vx: f32,
-    /// Smoothed visual progress (`0.0..=1.0`) for the left-edge indicator.
+    /// Smoothed visual progress (`0.0..=1.15`, with gentle rubber-band past
+    /// `1.0`) for the left-edge indicator.
     display: f32,
     /// Smoothed armed highlight blend (`0.0..=1.0`) for color/halo animation.
     armed_blend: f32,
@@ -254,9 +271,10 @@ pub struct SwipeBack {
 impl SwipeBack {
     fn reset(&mut self) {
         self.eligible = false;
-        self.cancelled = false;
+        self.axis = SwipeAxis::Undecided;
+        self.init_x = 0.0;
+        self.init_y = 0.0;
         self.dx = 0.0;
-        self.dy = 0.0;
         self.recent_vx = 0.0;
         self.display = 0.0;
         self.armed_blend = 0.0;
@@ -267,7 +285,8 @@ impl SwipeBack {
     }
 
     /// Visual state for the left-edge back indicator: `(progress, armed_blend)`,
-    /// both smoothly animated in `0.0..=1.0`.
+    /// where `progress` is in `0.0..=1.15` (with gentle rubber-band past `1.0`)
+    /// and `armed_blend` is smoothly animated in `0.0..=1.0`.
     pub fn indicator(&self) -> (f32, f32) {
         (self.display, self.armed_blend)
     }
@@ -282,9 +301,10 @@ impl SwipeBack {
         let over_horizontal =
             pointer.is_some_and(|pos| horizontal_rects.iter().any(|rect| rect.contains(pos)));
         self.eligible = over_messages && !over_horizontal;
-        self.cancelled = false;
+        self.axis = SwipeAxis::Undecided;
+        self.init_x = 0.0;
+        self.init_y = 0.0;
         self.dx = 0.0;
-        self.dy = 0.0;
         self.recent_vx = 0.0;
         self.armed = false;
         self.has_phase = has_phase;
@@ -294,36 +314,43 @@ impl SwipeBack {
     fn apply_move(&mut self, delta: egui::Vec2, dt: f32, now: f64) {
         self.last_input = Some(now);
         self.lifted = false;
-        if !self.eligible || self.cancelled {
+        if !self.eligible || self.axis == SwipeAxis::LockedOut {
             return;
         }
-        // Swiping left from rest cancels immediately; once pulled right,
-        // moving left scrubs the indicator back smoothly.
-        if self.dx == 0.0 && delta.x < 0.0 {
-            self.cancelled = true;
+        if self.axis == SwipeAxis::Undecided {
+            self.init_x += delta.x;
+            self.init_y += delta.y.abs();
+            if self.init_x.abs() < SWIPE_BACK_DEADZONE && self.init_y < SWIPE_BACK_DEADZONE {
+                return;
+            }
+            if self.init_x > 0.0 && self.init_x >= self.init_y * SWIPE_BACK_AXIS_RATIO {
+                self.axis = SwipeAxis::Horizontal;
+                self.dx = self.init_x.clamp(0.0, SWIPE_BACK_MAX_TRAVEL);
+                let inst_vx = self.init_x / dt.max(0.016);
+                self.recent_vx = inst_vx;
+                self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
+            } else {
+                self.axis = SwipeAxis::LockedOut;
+            }
             return;
         }
+
+        // Once locked onto Horizontal, the user can scrub right -> left -> 0
+        // -> right freely as many times as they want until fingers lift.
         self.dx = (self.dx + delta.x).clamp(0.0, SWIPE_BACK_MAX_TRAVEL);
-        self.dy += delta.y.abs();
         let inst_vx = delta.x / dt.max(0.016);
         self.recent_vx = self.recent_vx * 0.45 + inst_vx * 0.55;
-        if self.dx < 24.0 && self.dy > 16.0 && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs() {
-            self.cancelled = true;
-            self.dx = 0.0;
-            self.recent_vx = 0.0;
-            self.armed = false;
-        } else {
-            self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
-        }
+        self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
     }
 
     fn should_trigger_on_release(&self) -> bool {
+        if self.axis != SwipeAxis::Horizontal {
+            return false;
+        }
         if self.armed {
             return true;
         }
-        self.dx >= SWIPE_BACK_FLICK_MIN_DX
-            && self.recent_vx >= SWIPE_BACK_FLICK_VELOCITY
-            && self.dx >= self.dy * SWIPE_BACK_AXIS_RATIO
+        self.dx >= SWIPE_BACK_FLICK_MIN_DX && self.recent_vx >= SWIPE_BACK_FLICK_VELOCITY
     }
 
     /// Advances the detector with this frame's touchpad/wheel events and
@@ -354,21 +381,22 @@ impl SwipeBack {
                         self.last_input = Some(now);
                     }
                     crate::touchpad::TouchpadEvent::Move(dx, dy) => {
-                        if !self.eligible && !self.cancelled {
+                        if !self.eligible && self.axis == SwipeAxis::Undecided {
                             self.begin_gesture(over_messages, horizontal_rects, pointer, true);
                         }
                         moved = true;
                         self.apply_move(egui::vec2(dx, dy), dt, now);
                     }
                     crate::touchpad::TouchpadEvent::End => {
-                        if self.eligible && !self.cancelled && self.should_trigger_on_release() {
+                        if self.eligible && self.should_trigger_on_release() {
                             self.reset();
                             return true;
                         }
                         self.eligible = false;
-                        self.cancelled = false;
+                        self.axis = SwipeAxis::Undecided;
+                        self.init_x = 0.0;
+                        self.init_y = 0.0;
                         self.dx = 0.0;
-                        self.dy = 0.0;
                         self.recent_vx = 0.0;
                         self.armed = false;
                         self.has_phase = false;
@@ -435,15 +463,17 @@ impl SwipeBack {
             self.recent_vx *= (-dt * 18.0).exp();
         }
 
-        let ended_now = self.eligible && !self.cancelled && (lifted || (!moved && !gesture_alive));
+        let ended_now = self.eligible && (lifted || (!moved && !gesture_alive));
         if ended_now {
             if self.should_trigger_on_release() {
                 self.reset();
                 return true;
             }
             self.eligible = false;
+            self.axis = SwipeAxis::Undecided;
+            self.init_x = 0.0;
+            self.init_y = 0.0;
             self.dx = 0.0;
-            self.dy = 0.0;
             self.recent_vx = 0.0;
             self.armed = false;
             self.has_phase = false;
@@ -452,9 +482,10 @@ impl SwipeBack {
         self.lifted |= lifted;
         if !moved && !gesture_alive {
             self.eligible = false;
-            self.cancelled = false;
+            self.axis = SwipeAxis::Undecided;
+            self.init_x = 0.0;
+            self.init_y = 0.0;
             self.dx = 0.0;
-            self.dy = 0.0;
             self.recent_vx = 0.0;
             self.armed = false;
             self.has_phase = false;
@@ -465,25 +496,32 @@ impl SwipeBack {
     }
 
     fn advance_animation(&mut self, ctx: &egui::Context, dt: f32, needs_fallback_wakeup: bool) {
-        let active_drag = self.eligible && !self.cancelled && self.dx > 0.0;
-        let target_display = if active_drag {
-            (self.dx / SWIPE_BACK_THRESHOLD).clamp(0.0, 1.0)
+        let active_horizontal = self.eligible && self.axis == SwipeAxis::Horizontal;
+        let target_display = if active_horizontal {
+            let ratio = self.dx / SWIPE_BACK_THRESHOLD;
+            if ratio <= 1.0 {
+                ratio.max(0.0)
+            } else {
+                // Soft rubber-band stretch past 1.0 (up to ~1.15).
+                1.0 + ((ratio - 1.0) * 0.6).min(0.15)
+            }
         } else {
             0.0
         };
-        if active_drag {
+        if active_horizontal {
             if dt > 0.0 {
-                // Critically-responsive smoothing (~95% in 100 ms) so the
-                // circle glides smoothly with the fingers without stepping.
-                let factor = 1.0 - (-dt * 30.0).exp();
+                let factor = 1.0 - (-dt * 32.0).exp();
                 self.display += (target_display - self.display) * factor;
+                if (self.display - target_display).abs() < 0.001 {
+                    self.display = target_display;
+                }
             } else {
                 self.display = target_display;
             }
-            if (self.display - target_display).abs() > 0.002 {
+            if (self.display - target_display).abs() > 0.001 {
                 ctx.request_repaint();
             }
-            if needs_fallback_wakeup {
+            if needs_fallback_wakeup && self.dx > 0.0 {
                 ctx.request_repaint_after(Duration::from_secs_f64(SWIPE_BACK_FALLBACK_GAP));
             }
         } else if self.display > 0.0 {
@@ -498,7 +536,11 @@ impl SwipeBack {
             }
         }
 
-        let target_armed = if active_drag && self.armed { 1.0 } else { 0.0 };
+        let target_armed = if active_horizontal && self.armed {
+            1.0
+        } else {
+            0.0
+        };
         if (self.armed_blend - target_armed).abs() > 0.001 {
             if dt > 0.0 {
                 let step = dt / SWIPE_BACK_ARMED_BLEND_SECONDS;
@@ -17922,10 +17964,24 @@ mod tests {
             app.actions.is_empty(),
             "must not trigger while 2 fingers are still on touchpad"
         );
-        // Pull back left while still touching, then lift fingers -> cancelled.
-        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(-100.0, 0.0));
+        // Pull back ALL the way left past 0 (without lifting!), then swipe
+        // right AGAIN -> must stay fluid and re-arm, then pull back & lift to
+        // cancel cleanly.
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(-200.0, 10.0));
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(-30.0, 5.0));
+        run(&mut app, 6.28, egui::pos2(500.0, 100.0), vec![], false);
+        assert!(!app.swipe_back.armed, "pulling past 0 disarms");
+        // Swipe right again in the SAME gesture (fingers never lifted).
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(150.0, 5.0));
         run(&mut app, 6.30, egui::pos2(500.0, 100.0), vec![], false);
-        assert!(!app.swipe_back.armed, "pulling back disarms");
+        assert!(
+            app.swipe_back.armed,
+            "swiping right again after pulling back to 0 must still work"
+        );
+        // Pull back left again and lift fingers -> cancelled cleanly.
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(-120.0, 0.0));
+        run(&mut app, 6.31, egui::pos2(500.0, 100.0), vec![], false);
+        assert!(!app.swipe_back.armed, "pulling back disarms again");
         crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::End);
         run(&mut app, 6.32, egui::pos2(500.0, 100.0), vec![], false);
         assert!(

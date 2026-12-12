@@ -3116,15 +3116,20 @@ fn swipe_back_indicator(
     armed_blend: f32,
 ) {
     const BASE_RADIUS: f32 = 24.0;
-    let progress = progress.clamp(0.0, 1.0);
+    let clamped = progress.clamp(0.0, 1.0);
+    let overscroll = (progress - 1.0).clamp(0.0, 0.2);
     let armed = armed_blend.clamp(0.0, 1.0);
-    // Ease out so the circle slides out smoothly from behind the left edge.
-    let eased = 1.0 - (1.0 - progress).powi(2);
+    // Ease out so the circle slides out smoothly from behind the left edge,
+    // with subtle rubber-band stretch past the trigger end.
+    let eased = 1.0 - (1.0 - clamped).powi(2);
     let alpha = (eased * 1.15).clamp(0.0, 1.0);
-    let radius = BASE_RADIUS + 1.5 * armed;
+    let radius = BASE_RADIUS + 2.0 * armed;
     let start_x = rect.left() - BASE_RADIUS;
     let end_x = rect.left() + 14.0;
-    let center = pos2(start_x + (end_x - start_x) * eased, rect.center().y);
+    let center = pos2(
+        start_x + (end_x - start_x) * eased + overscroll * 28.0,
+        rect.center().y,
+    );
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
