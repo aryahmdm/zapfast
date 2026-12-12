@@ -49,13 +49,20 @@ pub const REVOKE_WINDOW: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 const SCROLL_GESTURE_GAP: f64 = 0.15;
 /// Horizontal travel, in points, of a two-finger swipe right to reach the
 /// armed back-trigger threshold (released past this point closes the chat).
-const SWIPE_BACK_THRESHOLD: f32 = 140.0;
+const SWIPE_BACK_THRESHOLD: f32 = 135.0;
+/// Minimum horizontal travel, in points, for a crisp fast flick right to close
+/// the chat on finger lift without needing to reach the full hold threshold.
+const SWIPE_BACK_FLICK_MIN_DX: f32 = 50.0;
+/// Minimum rightward velocity (points/sec) at finger lift for a fast flick.
+const SWIPE_BACK_FLICK_VELOCITY: f32 = 300.0;
 /// Maximum rubber-band travel beyond the trigger threshold so pulling back
 /// left feels responsive.
 const SWIPE_BACK_MAX_TRAVEL: f32 = SWIPE_BACK_THRESHOLD * 1.15;
 /// Duration, in seconds, for the swipe-back indicator to retract when a swipe
 /// is released before reaching the trigger threshold.
 const SWIPE_BACK_RETRACT_SECONDS: f32 = 0.16;
+/// Duration, in seconds, for the armed color/halo transition.
+const SWIPE_BACK_ARMED_BLEND_SECONDS: f32 = 0.11;
 /// Fallback pause, in seconds, to end a swipe-back gesture when neither
 /// platform HID contact tracking (Windows) nor `TouchPhase::Start`/`End`
 /// (macOS/Linux) is available.
@@ -201,38 +208,46 @@ impl ScrollRoute {
 }
 
 /// Interactive two-finger horizontal swipe-right back detector over the open
-/// chat's messages area. As the user swipes right, `progress()` grows from
-/// `0.0` to `1.0` to drive the floating left-edge back indicator; reaching the
-/// end arms the trigger (`armed() == true`), and releasing the gesture while
-/// armed closes the chat (`Action::CloseChat`). Pulling back left or releasing
-/// early cancels the gesture and smoothly retracts the indicator. Works across
-/// Windows (Precision Touchpad line deltas), macOS, and Linux (point deltas).
+/// chat's messages area. As the user swipes right, `indicator()` smoothly
+/// drives the floating left-edge back circle; reaching the end arms the trigger
+/// and releasing while armed (or performing a crisp fast rightward flick)
+/// closes the chat (`Action::CloseChat`). Holding fingers still keeps the
+/// gesture alive indefinitely, and pulling back left cancels cleanly.
+///
+/// On Windows, consumes a direct 120 Hz Precision Touchpad HID two-finger pan
+/// stream (`src/touchpad.rs`) so there is no `WM_MOUSEHWHEEL` recognition lag
+/// or post-lift inertia race; on macOS and Linux, uses native `MouseWheel`
+/// events with `TouchPhase::Start`/`End`.
 #[derive(Default)]
 pub struct SwipeBack {
     /// Whether the current gesture started over the messages pane and outside
     /// any horizontal scroll area.
     eligible: bool,
     /// Set if the gesture began vertically or swiped left from rest, locking
-    /// it out until the fingers lift or pause.
+    /// it out until the fingers lift.
     cancelled: bool,
     /// Accumulated horizontal travel in points (`0.0..=SWIPE_BACK_MAX_TRAVEL`).
     dx: f32,
     /// Accumulated absolute vertical travel in points while deciding axis.
     dy: f32,
-    /// Smoothed visual progress (`0.0..=1.0`) for the left-edge indicator,
-    /// including its retract animation after an early release.
+    /// Smoothed rightward horizontal velocity (points/sec) for fast-flick
+    /// detection on lift. Decays toward zero while fingers are held still.
+    recent_vx: f32,
+    /// Smoothed visual progress (`0.0..=1.0`) for the left-edge indicator.
     display: f32,
+    /// Smoothed armed highlight blend (`0.0..=1.0`) for color/halo animation.
+    armed_blend: f32,
     /// Whether the gesture currently sits at or past the trigger threshold.
     armed: bool,
-    /// Whether the gesture received an explicit `TouchPhase::Start` (macOS /
-    /// Linux), so it should wait for `TouchPhase::End` rather than timing out
-    /// while the user holds their fingers still.
+    /// Whether the gesture received an explicit start/end phase (Windows HID
+    /// or macOS/Linux `TouchPhase::Start`), so it waits for finger lift rather
+    /// than timing out while held.
     has_phase: bool,
-    /// When the gesture last received wheel input, in egui input time.
+    /// When the gesture last received movement input, in egui input time.
     last_input: Option<f64>,
-    /// Previous frame's egui input time, for smooth retract animation.
+    /// Previous frame's egui input time, for smooth interpolation & velocity.
     last_frame: Option<f64>,
-    /// Whether the fingers lifted (`TouchPhase::End | Cancel`).
+    /// Whether the fingers lifted (`TouchPhase::End | Cancel` or HID `End`).
     lifted: bool,
 }
 
@@ -242,30 +257,86 @@ impl SwipeBack {
         self.cancelled = false;
         self.dx = 0.0;
         self.dy = 0.0;
+        self.recent_vx = 0.0;
         self.display = 0.0;
+        self.armed_blend = 0.0;
         self.armed = false;
         self.has_phase = false;
         self.last_input = None;
         self.lifted = false;
     }
 
-    /// Visual state for the left-edge back indicator: `(progress, armed)` where
-    /// `progress` is in `0.0..=1.0` and `armed` is true once the gesture has
-    /// reached the trigger end.
-    pub fn indicator(&self) -> (f32, bool) {
-        (self.display, self.armed)
+    /// Visual state for the left-edge back indicator: `(progress, armed_blend)`,
+    /// both smoothly animated in `0.0..=1.0`.
+    pub fn indicator(&self) -> (f32, f32) {
+        (self.display, self.armed_blend)
     }
 
-    /// Advances the detector with this frame's wheel events and returns `true`
-    /// when a gesture that reached the trigger end is released.
+    fn begin_gesture(
+        &mut self,
+        over_messages: bool,
+        horizontal_rects: &[egui::Rect],
+        pointer: Option<egui::Pos2>,
+        has_phase: bool,
+    ) {
+        let over_horizontal =
+            pointer.is_some_and(|pos| horizontal_rects.iter().any(|rect| rect.contains(pos)));
+        self.eligible = over_messages && !over_horizontal;
+        self.cancelled = false;
+        self.dx = 0.0;
+        self.dy = 0.0;
+        self.recent_vx = 0.0;
+        self.armed = false;
+        self.has_phase = has_phase;
+        self.lifted = false;
+    }
+
+    fn apply_move(&mut self, delta: egui::Vec2, dt: f32, now: f64) {
+        self.last_input = Some(now);
+        self.lifted = false;
+        if !self.eligible || self.cancelled {
+            return;
+        }
+        // Swiping left from rest cancels immediately; once pulled right,
+        // moving left scrubs the indicator back smoothly.
+        if self.dx == 0.0 && delta.x < 0.0 {
+            self.cancelled = true;
+            return;
+        }
+        self.dx = (self.dx + delta.x).clamp(0.0, SWIPE_BACK_MAX_TRAVEL);
+        self.dy += delta.y.abs();
+        let inst_vx = delta.x / dt.max(0.016);
+        self.recent_vx = self.recent_vx * 0.45 + inst_vx * 0.55;
+        if self.dx < 24.0 && self.dy > 16.0 && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs() {
+            self.cancelled = true;
+            self.dx = 0.0;
+            self.recent_vx = 0.0;
+            self.armed = false;
+        } else {
+            self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
+        }
+    }
+
+    fn should_trigger_on_release(&self) -> bool {
+        if self.armed {
+            return true;
+        }
+        self.dx >= SWIPE_BACK_FLICK_MIN_DX
+            && self.recent_vx >= SWIPE_BACK_FLICK_VELOCITY
+            && self.dx >= self.dy * SWIPE_BACK_AXIS_RATIO
+    }
+
+    /// Advances the detector with this frame's touchpad/wheel events and
+    /// returns `true` when the gesture should close the open chat.
     fn update(
         &mut self,
         ctx: &egui::Context,
+        focused: bool,
         over_messages: bool,
         horizontal_rects: &[egui::Rect],
         pointer: Option<egui::Pos2>,
     ) -> bool {
-        crate::touchpad::ensure_started(ctx);
+        crate::touchpad::sync(ctx, focused);
         let now = ctx.input(|input| input.time);
         let dt = self
             .last_frame
@@ -273,6 +344,48 @@ impl SwipeBack {
             .unwrap_or(0.0);
         self.last_frame = Some(now);
 
+        if crate::touchpad::active() {
+            let events = crate::touchpad::drain_events();
+            let mut moved = false;
+            for event in events {
+                match event {
+                    crate::touchpad::TouchpadEvent::Start => {
+                        self.begin_gesture(over_messages, horizontal_rects, pointer, true);
+                        self.last_input = Some(now);
+                    }
+                    crate::touchpad::TouchpadEvent::Move(dx, dy) => {
+                        if !self.eligible && !self.cancelled {
+                            self.begin_gesture(over_messages, horizontal_rects, pointer, true);
+                        }
+                        moved = true;
+                        self.apply_move(egui::vec2(dx, dy), dt, now);
+                    }
+                    crate::touchpad::TouchpadEvent::End => {
+                        if self.eligible && !self.cancelled && self.should_trigger_on_release() {
+                            self.reset();
+                            return true;
+                        }
+                        self.eligible = false;
+                        self.cancelled = false;
+                        self.dx = 0.0;
+                        self.dy = 0.0;
+                        self.recent_vx = 0.0;
+                        self.armed = false;
+                        self.has_phase = false;
+                        self.lifted = true;
+                    }
+                }
+            }
+            // Decay velocity while fingers are held still so pausing cancels
+            // fast-flick momentum (while keeping `armed` intact if at threshold).
+            if !moved && dt > 0.0 {
+                self.recent_vx *= (-dt * 18.0).exp();
+            }
+            self.advance_animation(ctx, dt, false);
+            return false;
+        }
+
+        // macOS / Linux (native TouchPhase) and non-HID fallback path.
         let (frame_delta, started, lifted) = ctx.input(|input| {
             input.events.iter().fold(
                 (egui::Vec2::ZERO, false, false),
@@ -304,92 +417,73 @@ impl SwipeBack {
             )
         });
         let moved = frame_delta != egui::Vec2::ZERO;
-        let contacts = crate::touchpad::active_contacts();
-        let held_by_touchpad = contacts.is_some_and(|count| count >= 2);
-        let lifted_by_touchpad = contacts.is_some_and(|count| count < 2);
         let held_by_phase =
             self.has_phase && !lifted && self.last_input.is_some_and(|at| now - at < 10.0);
         let fallback_recent = self
             .last_input
             .is_some_and(|at| now - at < SWIPE_BACK_FALLBACK_GAP);
-        let gesture_alive =
-            held_by_touchpad || held_by_phase || (contacts.is_none() && fallback_recent);
-        let mut triggered = false;
+        let gesture_alive = held_by_phase || fallback_recent;
 
         if moved {
             if started || self.lifted || !gesture_alive {
-                let over_horizontal = pointer
-                    .is_some_and(|pos| horizontal_rects.iter().any(|rect| rect.contains(pos)));
-                // Ignore post-lift OS momentum when HID reports fingers are
-                // already off the touchpad.
-                self.eligible = over_messages && !over_horizontal && !lifted_by_touchpad;
-                self.cancelled = false;
-                self.dx = 0.0;
-                self.dy = 0.0;
-                self.armed = false;
-                self.has_phase = started;
+                self.begin_gesture(over_messages, horizontal_rects, pointer, started);
             } else if started {
                 self.has_phase = true;
             }
-            self.last_input = Some(now);
-            self.lifted = false;
-            if self.eligible && !self.cancelled {
-                // Swiping left from rest cancels the gesture immediately; once
-                // pulled right, moving left scrubs the indicator back smoothly.
-                if self.dx == 0.0 && frame_delta.x < 0.0 {
-                    self.cancelled = true;
-                } else {
-                    self.dx = (self.dx + frame_delta.x).clamp(0.0, SWIPE_BACK_MAX_TRAVEL);
-                    self.dy += frame_delta.y.abs();
-                    if self.dx < 24.0
-                        && self.dy > 16.0
-                        && self.dy * SWIPE_BACK_AXIS_RATIO > self.dx.abs()
-                    {
-                        self.cancelled = true;
-                        self.dx = 0.0;
-                        self.armed = false;
-                    } else {
-                        self.armed = self.dx >= SWIPE_BACK_THRESHOLD;
-                    }
-                }
-            }
+            self.apply_move(frame_delta, dt, now);
+        } else if dt > 0.0 {
+            self.recent_vx *= (-dt * 18.0).exp();
         }
 
-        // Release happens when fingers actually lift (TouchPhase::End/Cancel on
-        // macOS/Linux, or Precision Touchpad HID contacts dropping below 2 on
-        // Windows), or after the fallback pause on non-HID devices.
-        let ended_now = self.eligible
-            && !self.cancelled
-            && (lifted || lifted_by_touchpad || (!moved && !gesture_alive));
+        let ended_now = self.eligible && !self.cancelled && (lifted || (!moved && !gesture_alive));
         if ended_now {
-            if self.armed {
-                triggered = true;
+            if self.should_trigger_on_release() {
                 self.reset();
                 return true;
             }
             self.eligible = false;
             self.dx = 0.0;
             self.dy = 0.0;
+            self.recent_vx = 0.0;
             self.armed = false;
             self.has_phase = false;
         }
 
-        self.lifted |= lifted || lifted_by_touchpad;
+        self.lifted |= lifted;
         if !moved && !gesture_alive {
             self.eligible = false;
             self.cancelled = false;
             self.dx = 0.0;
             self.dy = 0.0;
+            self.recent_vx = 0.0;
             self.armed = false;
             self.has_phase = false;
         }
 
-        // Drive visual progress: direct 1:1 tracking while swiping or holding
-        // fingers on the pad, smooth retract back to 0 once released early.
-        if self.eligible && !self.cancelled && self.dx > 0.0 {
-            self.display = (self.dx / SWIPE_BACK_THRESHOLD).clamp(0.0, 1.0);
-            if contacts.is_none() && !self.has_phase {
-                // Fallback timer wakeup only when no live finger-lift signal exists.
+        self.advance_animation(ctx, dt, !self.has_phase);
+        false
+    }
+
+    fn advance_animation(&mut self, ctx: &egui::Context, dt: f32, needs_fallback_wakeup: bool) {
+        let active_drag = self.eligible && !self.cancelled && self.dx > 0.0;
+        let target_display = if active_drag {
+            (self.dx / SWIPE_BACK_THRESHOLD).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if active_drag {
+            if dt > 0.0 {
+                // Critically-responsive smoothing (~95% in 100 ms) so the
+                // circle glides smoothly with the fingers without stepping.
+                let factor = 1.0 - (-dt * 30.0).exp();
+                self.display += (target_display - self.display) * factor;
+            } else {
+                self.display = target_display;
+            }
+            if (self.display - target_display).abs() > 0.002 {
+                ctx.request_repaint();
+            }
+            if needs_fallback_wakeup {
                 ctx.request_repaint_after(Duration::from_secs_f64(SWIPE_BACK_FALLBACK_GAP));
             }
         } else if self.display > 0.0 {
@@ -404,7 +498,20 @@ impl SwipeBack {
             }
         }
 
-        triggered
+        let target_armed = if active_drag && self.armed { 1.0 } else { 0.0 };
+        if (self.armed_blend - target_armed).abs() > 0.001 {
+            if dt > 0.0 {
+                let step = dt / SWIPE_BACK_ARMED_BLEND_SECONDS;
+                if self.armed_blend < target_armed {
+                    self.armed_blend = (self.armed_blend + step).min(target_armed);
+                } else {
+                    self.armed_blend = (self.armed_blend - step).max(target_armed);
+                }
+            } else {
+                self.armed_blend = target_armed;
+            }
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -13451,16 +13558,21 @@ impl App {
             && self.picture_edit.is_none()
             && self.picture_inspecting.is_none();
         if !can_swipe_back {
+            crate::touchpad::sync(ctx, self.window_focused);
+            let _ = crate::touchpad::drain_events();
             self.swipe_back.reset();
             return;
         }
         let under = self.scroll_route.pane_under(ctx);
         let over_messages = matches!(under, Some((ScrollPane::Messages, _)));
         let pointer = under.map(|(_, pos)| pos);
-        if self
-            .swipe_back
-            .update(ctx, over_messages, &horizontal_rects, pointer)
-        {
+        if self.swipe_back.update(
+            ctx,
+            self.window_focused,
+            over_messages,
+            &horizontal_rects,
+            pointer,
+        ) {
             self.actions.push(Action::CloseChat);
         }
     }
@@ -17669,11 +17781,8 @@ mod tests {
                 false,
             );
         }
-        let (progress, armed) = app.swipe_back.indicator();
-        assert!(
-            (progress - 1.0).abs() < 0.01 && armed,
-            "armed at trigger end"
-        );
+        assert!(app.swipe_back.armed, "armed at trigger end");
+        assert!(app.swipe_back.indicator().0 > 0.5, "indicator visible");
         assert!(
             app.actions.is_empty(),
             "must not close before releasing the swipe"
@@ -17715,7 +17824,7 @@ mod tests {
                 false,
             );
         }
-        assert!(app.swipe_back.indicator().1, "armed before pullback");
+        assert!(app.swipe_back.armed, "armed before pullback");
         run(
             &mut app,
             1.28,
@@ -17728,8 +17837,10 @@ mod tests {
             )],
             false,
         );
-        let (pulled_back, still_armed) = app.swipe_back.indicator();
-        assert!(pulled_back > 0.0 && pulled_back < 1.0 && !still_armed);
+        assert!(
+            app.swipe_back.indicator().0 > 0.0 && !app.swipe_back.armed,
+            "pulling back disarms"
+        );
         run(
             &mut app,
             1.30,
@@ -17756,10 +17867,10 @@ mod tests {
                 false,
             );
         }
-        assert_eq!(app.swipe_back.indicator(), (0.0, false));
+        assert_eq!(app.swipe_back.indicator(), (0.0, 0.0));
 
-        // 2. Line-based swipe right (Windows Precision Touchpad, no
-        // TouchPhase::End) triggers CloseChat after the gesture pause.
+        // 2. Fallback line-based swipe right (no HID, no TouchPhase::End)
+        // triggers CloseChat after the gesture pause.
         app.actions.clear();
         for i in 0..4 {
             run(
@@ -17775,7 +17886,7 @@ mod tests {
                 false,
             );
         }
-        assert!(app.swipe_back.indicator().1, "line swipe arms at threshold");
+        assert!(app.swipe_back.armed, "line swipe arms at threshold");
         assert!(app.actions.is_empty(), "waits for release/pause");
         run(&mut app, 2.6, egui::pos2(500.0, 100.0), vec![], false);
         assert!(
@@ -17786,96 +17897,55 @@ mod tests {
             app.actions
         );
 
-        // 2b. With live Precision Touchpad contact tracking (Windows HID),
-        // holding 2 fingers still for seconds — whether mid-swipe or armed —
-        // keeps the gesture alive without triggering; pulling back left before
-        // lifting cancels cleanly; lifting while armed triggers immediately.
-        crate::touchpad::override_contacts(Some(2));
+        // 2b. Windows 120 Hz Precision Touchpad HID stream:
+        // - slow swipe + long hold stays alive without dropping
+        // - holding while armed never triggers until fingers lift
+        // - pulling back left before lifting cancels cleanly
+        // - fast single-frame flick right triggers immediately on lift
+        crate::touchpad::set_test_active(true);
         app.actions.clear();
-        run(
-            &mut app,
-            2.70,
-            egui::pos2(500.0, 100.0),
-            vec![wheel(
-                egui::MouseWheelUnit::Line,
-                egui::vec2(2.0, 0.0),
-                egui::Modifiers::NONE,
-                egui::TouchPhase::Move,
-            )],
-            false,
-        );
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Start);
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(80.0, 0.0));
+        run(&mut app, 2.70, egui::pos2(500.0, 100.0), vec![], false);
         // Pause 1.5s mid-swipe while 2 fingers stay on the touchpad.
         run(&mut app, 4.20, egui::pos2(500.0, 100.0), vec![], false);
-        let (mid_progress, mid_armed) = app.swipe_back.indicator();
         assert!(
-            mid_progress > 0.5 && !mid_armed,
+            app.swipe_back.indicator().0 > 0.5 && !app.swipe_back.armed,
             "slow swipe stays alive while 2 fingers remain on touchpad"
         );
         // Continue swiping to arm the trigger, then hold for 2 seconds.
-        run(
-            &mut app,
-            4.25,
-            egui::pos2(500.0, 100.0),
-            vec![wheel(
-                egui::MouseWheelUnit::Line,
-                egui::vec2(2.0, 0.0),
-                egui::Modifiers::NONE,
-                egui::TouchPhase::Move,
-            )],
-            false,
-        );
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(80.0, 0.0));
+        run(&mut app, 4.25, egui::pos2(500.0, 100.0), vec![], false);
         run(&mut app, 6.25, egui::pos2(500.0, 100.0), vec![], false);
-        assert!(app.swipe_back.indicator().1, "stays armed while held");
+        assert!(app.swipe_back.armed, "stays armed while held");
         assert!(
             app.actions.is_empty(),
             "must not trigger while 2 fingers are still on touchpad"
         );
         // Pull back left while still touching, then lift fingers -> cancelled.
-        run(
-            &mut app,
-            6.30,
-            egui::pos2(500.0, 100.0),
-            vec![wheel(
-                egui::MouseWheelUnit::Line,
-                egui::vec2(-2.5, 0.0),
-                egui::Modifiers::NONE,
-                egui::TouchPhase::Move,
-            )],
-            false,
-        );
-        assert!(!app.swipe_back.indicator().1, "pulling back disarms");
-        crate::touchpad::override_contacts(Some(0));
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(-100.0, 0.0));
+        run(&mut app, 6.30, egui::pos2(500.0, 100.0), vec![], false);
+        assert!(!app.swipe_back.armed, "pulling back disarms");
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::End);
         run(&mut app, 6.32, egui::pos2(500.0, 100.0), vec![], false);
         assert!(
             app.actions.is_empty(),
             "lifting after pulling back must not trigger CloseChat"
         );
-        // Now swipe right until armed and lift fingers -> triggers immediately.
-        crate::touchpad::override_contacts(Some(2));
-        for i in 0..4 {
-            run(
-                &mut app,
-                6.50 + f64::from(i) * 0.02,
-                egui::pos2(500.0, 100.0),
-                vec![wheel(
-                    egui::MouseWheelUnit::Line,
-                    egui::vec2(1.0, 0.0),
-                    egui::Modifiers::NONE,
-                    egui::TouchPhase::Move,
-                )],
-                false,
-            );
-        }
-        assert!(app.swipe_back.indicator().1 && app.actions.is_empty());
-        crate::touchpad::override_contacts(Some(0));
-        run(&mut app, 6.58, egui::pos2(500.0, 100.0), vec![], false);
+        // Fast crisp flick right (Start + Move + End within one frame) triggers
+        // CloseChat immediately without needing to reach the full hold distance.
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Start);
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::Move(75.0, 2.0));
+        crate::touchpad::push_test_event(crate::touchpad::TouchpadEvent::End);
+        run(&mut app, 6.50, egui::pos2(500.0, 100.0), vec![], false);
         assert!(
             app.actions
                 .iter()
                 .any(|action| matches!(action, Action::CloseChat)),
-            "lifting 2 fingers while armed closes the chat immediately"
+            "fast two-finger flick right closes the chat immediately: {:?}",
+            app.actions
         );
-        crate::touchpad::override_contacts(None);
+        crate::touchpad::set_test_active(false);
 
         // 3. Swipe left does NOT close the chat.
         app.actions.clear();

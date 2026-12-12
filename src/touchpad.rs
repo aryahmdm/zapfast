@@ -1,52 +1,92 @@
-//! Live Precision Touchpad finger-contact tracking.
+//! Live Precision Touchpad two-finger pan & contact tracking.
 //!
 //! On Windows, `winit` receives touchpad scrolling through `WM_MOUSEHWHEEL`,
-//! which never signals when fingers lift off the pad. Watching Precision
-//! Touchpad HID reports (`UsagePage = 0x0D`, `Usage = 0x05`) via Win32 Raw
-//! Input gives the live number of touching fingers so an interactive two-finger
-//! swipe stays alive as long as both fingers remain on the pad and finishes the
-//! instant they lift.
+//! which has startup recognition lag, coarse quantization, no finger-lift
+//! notification, and post-lift inertia that races with raw finger-up events.
+//! Watching Precision Touchpad HID reports (`UsagePage = 0x0D`, `Usage = 0x05`)
+//! via Win32 Raw Input gives a direct, low-latency, chronologically ordered
+//! `Start -> Move(dx, dy) -> End` stream from the two touching fingers' X/Y
+//! coordinates, making slow holds, pullbacks, and fast flicks all silky smooth.
 //!
-//! On macOS and Linux, `winit` already reports `TouchPhase::Start`/`End`, so
-//! `active_contacts()` returns `None` and the gesture relies on those phases.
+//! On macOS and Linux, `winit` already reports smooth point-unit `MouseWheel`
+//! events with `TouchPhase::Start`/`End`, so `active()` returns `false` and
+//! `SwipeBack` uses those native events directly.
+
+/// One chronological step of a hardware two-finger touchpad gesture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TouchpadEvent {
+    /// Exactly two fingers began touching the touchpad.
+    Start,
+    /// Two fingers moved by `(dx, dy)` in normalized virtual points
+    /// (`dx > 0.0` is physical movement to the right; `dy > 0.0` is downward).
+    Move(f32, f32),
+    /// The two-finger touch ended (lifted to <2 fingers or changed to 3+).
+    End,
+}
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::RefCell;
 
 #[cfg(test)]
 thread_local! {
-    static TEST_CONTACTS: Cell<Option<u32>> = const { Cell::new(None) };
+    static TEST_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_EVENTS: RefCell<Vec<TouchpadEvent>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Overrides the reported touchpad contact count for the current test thread.
+/// Enables/disables the mock Precision Touchpad HID stream on the current test
+/// thread and clears any queued test events.
 #[cfg(test)]
-pub fn override_contacts(contacts: Option<u32>) {
-    TEST_CONTACTS.with(|cell| cell.set(contacts));
+pub fn set_test_active(active: bool) {
+    TEST_ACTIVE.with(|cell| cell.set(active));
+    TEST_EVENTS.with(|events| events.borrow_mut().clear());
 }
 
-/// Starts the platform touchpad contact listener (once per process on Windows)
-/// and registers `ctx` so lifting fingers wakes the UI immediately.
-pub fn ensure_started(ctx: &egui::Context) {
+/// Queues a mock Precision Touchpad HID event on the current test thread.
+#[cfg(test)]
+pub fn push_test_event(event: TouchpadEvent) {
+    TEST_EVENTS.with(|events| events.borrow_mut().push(event));
+}
+
+/// Starts the platform touchpad listener (once per process on Windows) and
+/// updates the focus flag so background swipes in other apps are ignored.
+pub fn sync(ctx: &egui::Context, focused: bool) {
     #[cfg(all(windows, not(test)))]
-    imp::ensure_started(ctx);
+    imp::sync(ctx, focused);
     #[cfg(not(all(windows, not(test))))]
-    let _ = ctx;
+    {
+        let _ = (ctx, focused);
+    }
 }
 
-/// Returns the live number of fingers touching a Precision Touchpad, when the
-/// platform provides an active HID contact stream.
-pub fn active_contacts() -> Option<u32> {
+/// Whether a live Precision Touchpad HID stream has been detected.
+pub fn active() -> bool {
     #[cfg(test)]
-    if let Some(contacts) = TEST_CONTACTS.with(Cell::get) {
-        return Some(contacts);
+    if TEST_ACTIVE.with(std::cell::Cell::get) {
+        return true;
     }
     #[cfg(all(windows, not(test)))]
     {
-        imp::active_contacts()
+        imp::active()
     }
     #[cfg(not(all(windows, not(test))))]
     {
-        None
+        false
+    }
+}
+
+/// Drains all two-finger HID events received since the last frame.
+pub fn drain_events() -> Vec<TouchpadEvent> {
+    #[cfg(test)]
+    if TEST_ACTIVE.with(std::cell::Cell::get) {
+        return TEST_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        imp::drain_events()
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        Vec::new()
     }
 }
 
@@ -54,12 +94,14 @@ pub fn active_contacts() -> Option<u32> {
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
 
     use windows::Win32::Devices::HumanInterfaceDevice::{
-        HID_USAGE_DIGITIZER_TOUCH_PAD, HID_USAGE_PAGE_DIGITIZER, HIDP_CAPS, HIDP_STATUS_SUCCESS,
-        HidP_GetCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_Input, PHIDP_PREPARSED_DATA,
+        HID_USAGE_DIGITIZER_TOUCH_PAD, HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y,
+        HID_USAGE_PAGE_DIGITIZER, HID_USAGE_PAGE_GENERIC, HIDP_CAPS, HIDP_STATUS_SUCCESS,
+        HIDP_VALUE_CAPS, HidP_GetCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps,
+        HidP_Input, PHIDP_PREPARSED_DATA,
     };
     use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::{
@@ -73,22 +115,36 @@ mod imp {
     };
     use windows::core::PCWSTR;
 
+    use super::TouchpadEvent;
+
     /// HID Digitizer Usage: Tip Switch (1 while finger touches pad, 0 on lift).
     const HID_USAGE_DIGITIZER_TIP_SWITCH: u16 = 0x42;
     /// HID Digitizer Usage: Contact Count (contacts described in this frame).
     const HID_USAGE_DIGITIZER_CONTACT_COUNT: u16 = 0x54;
+    /// Normalized virtual points across the full physical width of a touchpad
+    /// (~100-120 mm, so ~14 mm travel is ~135 pt).
+    const PAD_WIDTH_POINTS: f32 = 1000.0;
+    /// Normalized virtual points across the full physical height of a touchpad.
+    const PAD_HEIGHT_POINTS: f32 = 650.0;
+    /// Cap queued HID events if the UI thread is momentarily paused.
+    const MAX_QUEUED_EVENTS: usize = 256;
 
     static START: Once = Once::new();
     static SEEN: AtomicBool = AtomicBool::new(false);
-    static CONTACTS: AtomicU32 = AtomicU32::new(0);
+    static FOCUSED: AtomicBool = AtomicBool::new(false);
+    static EVENTS: Mutex<Vec<TouchpadEvent>> = Mutex::new(Vec::new());
     static REPAINT_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
     struct DeviceState {
         preparsed: Vec<u8>,
         link_collections: u16,
+        x_span: f32,
+        y_span: f32,
         expected: u32,
         seen_slots: u32,
-        frame_tips: u32,
+        frame_points: Vec<(f32, f32)>,
+        tracking_two: bool,
+        prev_centroid: Option<(f32, f32)>,
     }
 
     thread_local! {
@@ -96,7 +152,8 @@ mod imp {
         static DEVICES: RefCell<HashMap<isize, DeviceState>> = RefCell::new(HashMap::new());
     }
 
-    pub(super) fn ensure_started(ctx: &egui::Context) {
+    pub(super) fn sync(ctx: &egui::Context, focused: bool) {
+        FOCUSED.store(focused, Ordering::Release);
         if let Ok(mut guard) = REPAINT_CTX.lock() {
             *guard = Some(ctx.clone());
         }
@@ -107,20 +164,36 @@ mod imp {
         });
     }
 
-    pub(super) fn active_contacts() -> Option<u32> {
+    pub(super) fn active() -> bool {
         SEEN.load(Ordering::Acquire)
-            .then(|| CONTACTS.load(Ordering::Acquire))
     }
 
-    fn publish_contacts(count: u32) {
-        let prev = CONTACTS.swap(count, Ordering::AcqRel);
-        SEEN.store(true, Ordering::Release);
-        if prev >= 2 && count < 2 {
-            if let Ok(guard) = REPAINT_CTX.lock()
-                && let Some(ctx) = guard.as_ref()
-            {
-                ctx.request_repaint();
+    pub(super) fn drain_events() -> Vec<TouchpadEvent> {
+        EVENTS
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+
+    fn push_event(event: TouchpadEvent) {
+        if let Ok(mut queue) = EVENTS.lock() {
+            if queue.len() < MAX_QUEUED_EVENTS {
+                // Coalesce consecutive Move events to avoid redundant work while
+                // preserving exact Start/End ordering around them.
+                if let (Some(TouchpadEvent::Move(px, py)), TouchpadEvent::Move(dx, dy)) =
+                    (queue.last_mut(), event)
+                {
+                    *px += dx;
+                    *py += dy;
+                } else {
+                    queue.push(event);
+                }
             }
+        }
+        if let Ok(guard) = REPAINT_CTX.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.request_repaint();
         }
     }
 
@@ -290,16 +363,60 @@ mod imp {
         if caps_status != HIDP_STATUS_SUCCESS {
             return None;
         }
+
+        let mut x_span = 1000.0_f32;
+        let mut y_span = 650.0_f32;
+        let mut cap_len = caps.NumberInputValueCaps;
+        if cap_len > 0 {
+            let mut value_caps = vec![HIDP_VALUE_CAPS::default(); cap_len as usize];
+            let vc_status =
+                unsafe { HidP_GetValueCaps(HidP_Input, value_caps.as_mut_ptr(), &mut cap_len, pp) };
+            if vc_status == HIDP_STATUS_SUCCESS {
+                for vc in &value_caps[..cap_len as usize] {
+                    if vc.UsagePage != HID_USAGE_PAGE_GENERIC || vc.IsRange {
+                        continue;
+                    }
+                    // SAFETY: `!vc.IsRange` guarantees the `NotRange` variant is active.
+                    let usage = unsafe { vc.Anonymous.NotRange.Usage };
+                    let span = (vc.LogicalMax - vc.LogicalMin) as f32;
+                    if span > 10.0 {
+                        if usage == HID_USAGE_GENERIC_X {
+                            x_span = span;
+                        } else if usage == HID_USAGE_GENERIC_Y {
+                            y_span = span;
+                        }
+                    }
+                }
+            }
+        }
+
         Some(DeviceState {
             preparsed,
             link_collections: caps.NumberLinkCollectionNodes,
+            x_span,
+            y_span,
             expected: 0,
             seen_slots: 0,
-            frame_tips: 0,
+            frame_points: Vec::with_capacity(5),
+            tracking_two: false,
+            prev_centroid: None,
         })
     }
 
     fn process_report(state: &mut DeviceState, report: &mut [u8]) {
+        SEEN.store(true, Ordering::Release);
+        if !FOCUSED.load(Ordering::Acquire) {
+            if state.tracking_two {
+                state.tracking_two = false;
+                state.prev_centroid = None;
+                push_event(TouchpadEvent::End);
+            }
+            state.expected = 0;
+            state.seen_slots = 0;
+            state.frame_points.clear();
+            return;
+        }
+
         let pp = PHIDP_PREPARSED_DATA(state.preparsed.as_mut_ptr() as isize);
         let mut contact_count = 0u32;
         let has_contact_count = unsafe {
@@ -314,7 +431,8 @@ mod imp {
             ) == HIDP_STATUS_SUCCESS
         };
 
-        let mut tips_in_packet = 0u32;
+        let mut packet_points = [(0.0_f32, 0.0_f32); 8];
+        let mut packet_point_count = 0usize;
         let mut valid_collections = 0u32;
         let mut usages = [0u16; 16];
         for lc in 1..state.link_collections {
@@ -332,44 +450,106 @@ mod imp {
             };
             if status == HIDP_STATUS_SUCCESS {
                 valid_collections += 1;
-                if usages[..len as usize].contains(&HID_USAGE_DIGITIZER_TIP_SWITCH) {
-                    tips_in_packet += 1;
+                if usages[..len as usize].contains(&HID_USAGE_DIGITIZER_TIP_SWITCH)
+                    && packet_point_count < packet_points.len()
+                {
+                    let mut x = 0u32;
+                    let mut y = 0u32;
+                    let got_x = unsafe {
+                        HidP_GetUsageValue(
+                            HidP_Input,
+                            HID_USAGE_PAGE_GENERIC,
+                            Some(lc),
+                            HID_USAGE_GENERIC_X,
+                            &mut x,
+                            pp,
+                            report,
+                        ) == HIDP_STATUS_SUCCESS
+                    };
+                    let got_y = unsafe {
+                        HidP_GetUsageValue(
+                            HidP_Input,
+                            HID_USAGE_PAGE_GENERIC,
+                            Some(lc),
+                            HID_USAGE_GENERIC_Y,
+                            &mut y,
+                            pp,
+                            report,
+                        ) == HIDP_STATUS_SUCCESS
+                    };
+                    if got_x && got_y {
+                        packet_points[packet_point_count] = (x as f32, y as f32);
+                        packet_point_count += 1;
+                    }
                 }
             }
         }
 
         let slots = valid_collections.max(1);
         if !has_contact_count {
-            publish_contacts(tips_in_packet);
+            state.frame_points.clear();
+            state
+                .frame_points
+                .extend_from_slice(&packet_points[..packet_point_count]);
+            complete_frame(state);
             return;
         }
 
         if contact_count > 0 {
+            state.frame_points.clear();
+            state
+                .frame_points
+                .extend_from_slice(&packet_points[..packet_point_count]);
             if contact_count <= slots {
-                // Parallel mode: every contact in the frame is in this packet.
                 state.expected = 0;
                 state.seen_slots = 0;
-                state.frame_tips = 0;
-                publish_contacts(tips_in_packet);
+                complete_frame(state);
             } else {
-                // Hybrid multi-packet mode: first packet of a frame.
                 state.expected = contact_count;
                 state.seen_slots = slots;
-                state.frame_tips = tips_in_packet;
             }
         } else if state.expected > 0 {
-            // Hybrid continuation packet.
+            state
+                .frame_points
+                .extend_from_slice(&packet_points[..packet_point_count]);
             state.seen_slots += slots;
-            state.frame_tips += tips_in_packet;
             if state.seen_slots >= state.expected {
-                let total = state.frame_tips;
                 state.expected = 0;
                 state.seen_slots = 0;
-                state.frame_tips = 0;
-                publish_contacts(total);
+                complete_frame(state);
             }
         } else {
-            publish_contacts(tips_in_packet);
+            state.frame_points.clear();
+            state
+                .frame_points
+                .extend_from_slice(&packet_points[..packet_point_count]);
+            complete_frame(state);
+        }
+    }
+
+    fn complete_frame(state: &mut DeviceState) {
+        if state.frame_points.len() == 2 {
+            let (x0, y0) = state.frame_points[0];
+            let (x1, y1) = state.frame_points[1];
+            let centroid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            if state.tracking_two {
+                if let Some((px, py)) = state.prev_centroid {
+                    let dx = ((centroid.0 - px) / state.x_span) * PAD_WIDTH_POINTS;
+                    let dy = ((centroid.1 - py) / state.y_span) * PAD_HEIGHT_POINTS;
+                    if (dx != 0.0 || dy != 0.0) && dx.abs() < 250.0 && dy.abs() < 250.0 {
+                        push_event(TouchpadEvent::Move(dx, dy));
+                    }
+                }
+                state.prev_centroid = Some(centroid);
+            } else {
+                state.tracking_two = true;
+                state.prev_centroid = Some(centroid);
+                push_event(TouchpadEvent::Start);
+            }
+        } else if state.tracking_two {
+            state.tracking_two = false;
+            state.prev_centroid = None;
+            push_event(TouchpadEvent::End);
         }
     }
 }

@@ -3091,66 +3091,76 @@ const STICKY_DATE_HOLD: f64 = 1.0;
 /// How long the sticky date takes to fade out.
 const STICKY_DATE_FADE: f32 = 0.25;
 
+/// Linearly blends two colors by `t` in `0.0..=1.0`.
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix =
+        |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 /// Paints a floating circular back indicator emerging from the left edge of
 /// the chat messages pane as the user performs a two-finger swipe right.
-/// Reaches full highlight (`armed == true`) at the trigger end, signalling
-/// that releasing the gesture will return to the chat list.
+/// `armed_blend` smoothly transitions the disc from neutral to the accent
+/// highlight + halo as it crosses the trigger threshold.
 fn swipe_back_indicator(
     ui: &mut egui::Ui,
     palette: &Palette,
     rect: Rect,
     progress: f32,
-    armed: bool,
+    armed_blend: f32,
 ) {
-    const RADIUS: f32 = 24.0;
+    const BASE_RADIUS: f32 = 24.0;
     let progress = progress.clamp(0.0, 1.0);
+    let armed = armed_blend.clamp(0.0, 1.0);
     // Ease out so the circle slides out smoothly from behind the left edge.
     let eased = 1.0 - (1.0 - progress).powi(2);
     let alpha = (eased * 1.15).clamp(0.0, 1.0);
-    let start_x = rect.left() - RADIUS;
+    let radius = BASE_RADIUS + 1.5 * armed;
+    let start_x = rect.left() - BASE_RADIUS;
     let end_x = rect.left() + 14.0;
     let center = pos2(start_x + (end_x - start_x) * eased, rect.center().y);
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
         let painter = ui.painter();
-        if armed {
-            // Soft accent halo + filled accent disc when armed at the trigger end.
+        if armed < 0.99 {
             painter.circle_filled(
                 center,
-                RADIUS + 5.0,
-                palette.accent.gamma_multiply(0.22 * alpha),
-            );
-            painter.circle_filled(center, RADIUS, palette.accent.gamma_multiply(0.96 * alpha));
-            let icon_rect = Rect::from_center_size(center, Vec2::splat(20.0));
-            theme::paint_icon(
-                ui,
-                Icon::ArrowLeft,
-                icon_rect,
-                20.0,
-                palette.on_accent.gamma_multiply(alpha),
-            );
-        } else {
-            painter.circle_filled(
-                center,
-                RADIUS + 2.0,
-                palette.shadow.gamma_multiply(0.18 * alpha),
-            );
-            painter.circle_filled(center, RADIUS, palette.surface.gamma_multiply(0.95 * alpha));
-            painter.circle_stroke(
-                center,
-                RADIUS,
-                Stroke::new(1.0, palette.outline.gamma_multiply(0.55 * alpha)),
-            );
-            let icon_rect = Rect::from_center_size(center, Vec2::splat(18.0));
-            theme::paint_icon(
-                ui,
-                Icon::ArrowLeft,
-                icon_rect,
-                18.0,
-                palette.text.gamma_multiply(0.45 + 0.45 * alpha),
+                radius + 2.0,
+                palette.shadow.gamma_multiply(0.18 * alpha * (1.0 - armed)),
             );
         }
+        if armed > 0.01 {
+            painter.circle_filled(
+                center,
+                radius + 5.0,
+                palette.accent.gamma_multiply(0.22 * alpha * armed),
+            );
+        }
+        let fill = blend_color(palette.surface, palette.accent, armed);
+        painter.circle_filled(center, radius, fill.gamma_multiply(0.95 * alpha));
+        if armed < 0.99 {
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(
+                    1.0,
+                    palette.outline.gamma_multiply(0.55 * alpha * (1.0 - armed)),
+                ),
+            );
+        }
+        let icon_size = 18.0 + 2.0 * armed;
+        let icon_rect = Rect::from_center_size(center, Vec2::splat(icon_size));
+        let neutral_icon = palette.text.gamma_multiply(0.45 + 0.45 * alpha);
+        let armed_icon = palette.on_accent.gamma_multiply(alpha);
+        let icon_color = blend_color(neutral_icon, armed_icon, armed);
+        theme::paint_icon(ui, Icon::ArrowLeft, icon_rect, icon_size, icon_color);
     });
 }
 
