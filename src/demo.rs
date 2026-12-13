@@ -3624,6 +3624,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // One pinned message: its line under the chat header and its mark
             // on the bubble.
             "pinned" => pin_sample(app),
+            "swipe-mid" => app.swipe_back.set_demo_indicator(0.58, 0.0),
+            "swipe-armed" => app.swipe_back.set_demo_indicator(1.08, 1.0),
+            "back-right" => app.swipe_back.demo_back_right = true,
             "light" => {
                 app.settings.theme = ThemeChoice::Light;
             }

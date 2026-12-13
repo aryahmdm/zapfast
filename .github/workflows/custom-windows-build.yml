@@ -29,8 +29,8 @@ jobs:
           cargo test --locked --lib a_narrow_window
           cargo test --locked --lib two_finger_swipe_right_closes_open_chat
           cargo test --locked --lib header_fits
-      - name: Build release binary
-        run: cargo build --locked --release
+      - name: Build demo release binary
+        run: cargo build --locked --release --features demo
       - name: Upload zapfast.exe
         uses: actions/upload-artifact@v7
         with:

@@ -463,9 +463,13 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     ui.add_space(super::rail::lights_overhang(ui.ctx()));
                 }
                 ui.add_space(room.left);
+                #[cfg(feature = "demo")]
+                let back_on_right = app.swipe_back.demo_back_right;
+                #[cfg(not(feature = "demo"))]
+                let back_on_right = false;
                 // A narrow window shows the list or the chat, not both;
                 // this is the way back to the list.
-                if narrow {
+                if narrow && !back_on_right {
                     let back_glass = ui.painter().add(egui::Shape::Noop);
                     // On the Calls tab the list underneath is the call
                     // history.
@@ -510,7 +514,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                 let community = app.community_of_chat(chat).cloned();
                 let community_button = if community.is_some() { 1.0 } else { 0.0 };
                 let extra = room.right + caption_gap(room.right);
-                let buttons = 2.0 + call_buttons + community_button;
+                let buttons = if narrow && back_on_right { 3.0 } else { 2.0 }
+                    + call_buttons
+                    + community_button;
                 // In a narrow pane, or on vibrant glass, which takes more room,
                 // Search and the call buttons go into More rather than push
                 // the name under them.
@@ -956,6 +962,33 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                 .show(|ui| {
                                     super::communities::switcher_popup(app, ui, comm, &chat.id);
                                 });
+                        }
+                    }
+                    if narrow && back_on_right {
+                        if palette.vibrant() {
+                            ui.add_space(BUTTON_GAP);
+                        }
+                        let back_glass = ui.painter().add(egui::Shape::Noop);
+                        let back_label = if app.page == crate::model::Page::Calls {
+                            crate::i18n::gettext(app.locale, "Back to the calls").into_owned()
+                        } else {
+                            crate::i18n::gettext(app.locale, "Back to chats").into_owned()
+                        };
+                        let back = theme::icon_button(
+                            ui,
+                            Icon::ArrowLeft,
+                            18.0,
+                            palette.secondary,
+                            palette.text,
+                            &back_label,
+                        )
+                        .tab_stop(Stop::Back);
+                        if palette.vibrant() {
+                            ui.painter()
+                                .set(back_glass, glass_button(&palette, back.rect));
+                        }
+                        if back.clicked() {
+                            app.actions.push(Action::CloseChat);
                         }
                     }
                 });

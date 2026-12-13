@@ -266,6 +266,12 @@ pub struct SwipeBack {
     last_frame: Option<f64>,
     /// Whether the fingers lifted (`TouchPhase::End | Cancel` or HID `End`).
     lifted: bool,
+    /// Demo-only frozen indicator override for PR screenshots.
+    #[cfg(feature = "demo")]
+    demo_lock: Option<(f32, f32)>,
+    /// Demo-only flag to render the legacy right-side Back button for before/after screenshots.
+    #[cfg(feature = "demo")]
+    pub demo_back_right: bool,
 }
 
 impl SwipeBack {
@@ -284,10 +290,19 @@ impl SwipeBack {
         self.lifted = false;
     }
 
+    #[cfg(feature = "demo")]
+    pub fn set_demo_indicator(&mut self, progress: f32, armed_blend: f32) {
+        self.demo_lock = Some((progress, armed_blend));
+    }
+
     /// Visual state for the left-edge back indicator: `(progress, armed_blend)`,
     /// where `progress` is in `0.0..=1.15` (with gentle rubber-band past `1.0`)
     /// and `armed_blend` is smoothly animated in `0.0..=1.0`.
     pub fn indicator(&self) -> (f32, f32) {
+        #[cfg(feature = "demo")]
+        if let Some(locked) = self.demo_lock {
+            return locked;
+        }
         (self.display, self.armed_blend)
     }
 
