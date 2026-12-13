@@ -463,9 +463,9 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     ui.add_space(super::rail::lights_overhang(ui.ctx()));
                 }
                 ui.add_space(room.left);
-                #[cfg(feature = "demo")]
+                #[cfg(any(test, feature = "demo"))]
                 let back_on_right = app.swipe_back.demo_back_right;
-                #[cfg(not(feature = "demo"))]
+                #[cfg(not(any(test, feature = "demo")))]
                 let back_on_right = false;
                 // A narrow window shows the list or the chat, not both;
                 // this is the way back to the list.
