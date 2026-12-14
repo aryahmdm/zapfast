@@ -81,27 +81,27 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            window: Color32::from_rgb(0x0b, 0x14, 0x1a),
-            panel: Color32::from_rgb(0x11, 0x1b, 0x21),
-            surface: Color32::from_rgb(0x20, 0x2c, 0x33),
-            surface_hover: Color32::from_rgb(0x2a, 0x39, 0x42),
-            surface_active: Color32::from_rgb(0x35, 0x44, 0x4d),
-            outline: Color32::from_rgb(0x22, 0x2d, 0x34),
-            text: Color32::from_rgb(0xe9, 0xed, 0xef),
+            window: Color32::from_rgb(0x1d, 0x1f, 0x1f),
+            panel: Color32::from_rgb(0x16, 0x17, 0x17),
+            surface: Color32::from_rgb(0x2e, 0x30, 0x30),
+            surface_hover: Color32::from_rgb(0x29, 0x2b, 0x2b),
+            surface_active: Color32::from_rgb(0x36, 0x38, 0x38),
+            outline: Color32::from_rgb(0x2c, 0x2e, 0x2e),
+            text: Color32::from_rgb(0xf7, 0xf8, 0xfa),
             // Secondary and dim text reach WCAG AA (4.5:1) on the window,
             // panel, surface, and menu colours.
-            secondary: Color32::from_rgb(0x97, 0xa5, 0xae),
-            dim: Color32::from_rgb(0x8a, 0x98, 0x9f),
-            accent: Color32::from_rgb(0x00, 0xa8, 0x84),
-            accent_hover: Color32::from_rgb(0x06, 0xcf, 0x9c),
-            on_accent: Color32::from_rgb(0x0b, 0x14, 0x1a),
+            secondary: Color32::from_rgb(0xa8, 0xab, 0xab),
+            dim: Color32::from_rgb(0x98, 0x9b, 0x9b),
+            accent: Color32::from_rgb(0x21, 0xc0, 0x63),
+            accent_hover: Color32::from_rgb(0x25, 0xd3, 0x66),
+            on_accent: Color32::from_rgb(0x11, 0x12, 0x12),
             danger: Color32::from_rgb(0xf1, 0x5c, 0x6d),
             warning: Color32::from_rgb(0xff, 0xd2, 0x79),
-            overlay: Color32::from_rgb(0x23, 0x31, 0x38),
-            shadow: Color32::from_black_alpha(140),
-            chat: Color32::from_rgb(0x0b, 0x14, 0x1a),
-            bubble_in: Color32::from_rgb(0x20, 0x2c, 0x33),
-            bubble_out: Color32::from_rgb(0x00, 0x5c, 0x4b),
+            overlay: Color32::from_rgb(0x24, 0x26, 0x26),
+            shadow: Color32::from_black_alpha(150),
+            chat: Color32::from_rgb(0x16, 0x17, 0x17),
+            bubble_in: Color32::from_rgb(0x24, 0x26, 0x26),
+            bubble_out: Color32::from_rgb(0x14, 0x4d, 0x37),
             link: Color32::from_rgb(0x53, 0xbd, 0xeb),
             read: Color32::from_rgb(0x53, 0xbd, 0xeb),
             bubbles: BubbleStyle::WhatsApp,
@@ -604,7 +604,7 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color32 {
 pub const RADIUS: u8 = 8;
 pub const RADIUS_SMALL: u8 = 4;
 pub const FOCUS_STROKE_WIDTH: f32 = 1.0;
-pub const ROW_HEIGHT: f32 = 68.0;
+pub const ROW_HEIGHT: f32 = 72.0;
 pub const TOP_BAR_HEIGHT: f32 = 60.0;
 
 pub fn regular(size: f32) -> egui::FontId {

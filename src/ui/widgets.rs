@@ -1041,19 +1041,19 @@ pub fn search_field(
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    let height = 34.0;
+    let height = 38.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let has_focus = ui.memory(|memory| memory.has_focus(id));
     // Over a vibrant window's material, a tint that lets it show through.
     let fill = match (palette.vibrant(), has_focus) {
         (true, false) => palette.tint(theme::TINT_FIELD),
         (true, true) => palette.tint(theme::TINT_FIELD + theme::TINT_HOVER),
-        (false, true) => palette.surface_hover,
+        (false, true) => palette.surface_active,
         (false, false) => palette.surface,
     };
     ui.painter().rect_filled(rect, height / 2.0, fill);
     let icon_rect =
-        Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
+        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0));
     Icon::Search
         .image(palette.secondary, 16.0)
         .paint_at(ui, icon_rect);
@@ -1069,8 +1069,8 @@ pub fn search_field(
     let middle = paint::cap_middle(ui.ctx(), &probe);
     let top = fastframe_text::snap_to_pixels(rect.center().y - middle, ui.ctx().pixels_per_point());
     let field_rect = Rect::from_min_max(
-        pos2(rect.left() + 34.0, top),
-        pos2(rect.right() - 30.0, top + line_height),
+        pos2(rect.left() + 40.0, top),
+        pos2(rect.right() - 32.0, top + line_height),
     );
     // The editor is one line tall now; the rest of the pill still focuses
     // it, as it did when the editor filled the pill. Registered first, so
@@ -1707,14 +1707,14 @@ fn dotted_chip(
         palette.secondary
     };
     let painter = ui.painter();
-    let text = painter.layout_no_wrap(label.to_owned(), theme::medium(12.5), color);
+    let text = painter.layout_no_wrap(label.to_owned(), theme::medium(13.0), color);
     let number =
-        (count > 0).then(|| painter.layout_no_wrap(count.to_string(), theme::regular(11.5), color));
+        (count > 0).then(|| painter.layout_no_wrap(count.to_string(), theme::regular(12.0), color));
     let gap = 5.0;
     let dot_width = if dot.is_some() { 8.0 + gap } else { 0.0 };
     let width =
         dot_width + text.size().x + number.as_ref().map_or(0.0, |number| gap + number.size().x);
-    let (rect, response) = ui.allocate_exact_size(vec2(width + 18.0, 28.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 24.0, 32.0), Sense::click());
     theme::reveal_focus(&response);
     theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
     if ui.is_rect_visible(rect) {
@@ -1722,6 +1722,12 @@ fn dotted_chip(
         if selected {
             ui.painter()
                 .rect_filled(rect, radius, palette.accent.gamma_multiply(0.18));
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, palette.accent.gamma_multiply(0.35)),
+                egui::StrokeKind::Inside,
+            );
         } else {
             let (hover, edge) = if palette.vibrant() {
                 (
@@ -1743,10 +1749,10 @@ fn dotted_chip(
         }
         if let Some(dot) = dot {
             ui.painter()
-                .circle_filled(pos2(rect.left() + 13.0, rect.center().y), 4.0, dot);
+                .circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, dot);
         }
         let mut pos = pos2(
-            rect.left() + 9.0 + dot_width,
+            rect.left() + 12.0 + dot_width,
             rect.center().y - text.size().y / 2.0,
         );
         let advance = text.size().x + gap;

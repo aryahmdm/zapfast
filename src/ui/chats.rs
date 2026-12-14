@@ -144,9 +144,9 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     // the rows' timestamps do.
     Frame::new()
         .inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 8,
+            left: 16,
+            right: 16,
+            top: 10,
             bottom: HEADER_BOTTOM as i8,
         })
         .show(ui, |ui| {
@@ -253,7 +253,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
                         header_title(
                             ui,
                             &tab_title(app, &app.page),
-                            theme::bold(20.0),
+                            theme::bold(22.0),
                             palette.text,
                             buttons_width,
                         );
@@ -271,7 +271,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             // chips: the header ends with its row, as tall as the chat
             // header beside it, and the rows start under it.
             if app.page != Page::Updates && !every_accounts_unread(app) {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 search_and_filters(app, ui);
             }
         });
@@ -463,17 +463,24 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 } else {
                     name.into_owned()
                 };
-                if theme::icon_button(
-                    ui,
-                    Icon::SquarePen,
-                    HEADER_ICON,
-                    palette.secondary,
-                    palette.text,
-                    tooltip.as_ref(),
-                )
-                .tab_stop(Stop::NewChat)
-                .clicked()
-                {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                let response = response
+                    .on_hover_text(tooltip.as_ref())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .tab_stop(Stop::NewChat);
+                theme::reveal_focus(&response);
+                theme::focus_outline(ui, response.id, rect, rect.height() / 2.0);
+                if ui.is_rect_visible(rect) {
+                    let fill = if response.hovered() || response.is_pointer_button_down_on() {
+                        palette.accent_hover
+                    } else {
+                        palette.accent
+                    };
+                    ui.painter()
+                        .circle_filled(rect.center(), rect.width() / 2.0, fill);
+                    theme::paint_icon(ui, Icon::Plus, rect, 18.0, palette.on_accent);
+                }
+                if response.clicked() {
                     app.actions.push(Action::ShowDialog(Dialog::NewChat));
                 }
             }
@@ -703,7 +710,7 @@ fn macos_header(app: &mut App, ui: &mut egui::Ui) {
             // chips: the header ends with its row, as tall as the chat
             // header beside it, and the rows start under it.
             if app.page != Page::Updates && !every_accounts_unread(app) {
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 search_and_filters(app, ui);
             }
         });
@@ -743,7 +750,7 @@ fn filter_chips(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     let output = widgets::chip_scroll_row(ui, "chat-filters", |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for filter in ChatFilter::EVERY {
                 let count = match filter {
                     ChatFilter::All => 0,
@@ -2099,11 +2106,7 @@ fn paint_row_head(
     let right = rect.right() - row_layout::RIGHT_INSET;
     let unread = head.unread;
     let muted = head.muted;
-    let stamp_color = if unread && !muted {
-        palette.accent
-    } else {
-        palette.dim
-    };
+    let stamp_color = if unread { palette.accent } else { palette.dim };
     let stamp = if head.last_activity > 0 {
         crate::util::chat_stamp(locale, head.last_activity)
     } else {
@@ -2157,10 +2160,10 @@ fn paint_row_head(
         let width = widgets::unread_indicator(
             ui,
             palette,
-            pos2(badge_right - 10.0, line_y + 8.0),
+            pos2(badge_right - 10.0, line_y + 9.0),
             head.count,
             head.marked_unread,
-            muted,
+            false,
         );
         badge_right -= width + 6.0;
     }
@@ -2212,18 +2215,18 @@ const MENU_MIN_WIDTH: f32 = 190.0;
 pub(crate) mod row_layout {
     /// The avatar's side, and its centre's distance from the row's left.
     pub const AVATAR: f32 = 48.0;
-    pub const AVATAR_CENTER: f32 = 38.0;
+    pub const AVATAR_CENTER: f32 = 40.0;
     /// Where the name and the line under it start.
-    pub const TEXT_LEFT: f32 = 76.0;
+    pub const TEXT_LEFT: f32 = 78.0;
     /// The room right of the time and the badges.
-    pub const RIGHT_INSET: f32 = 14.0;
+    pub const RIGHT_INSET: f32 = 16.0;
     /// The top of the name, and of the line under it.
-    pub const NAME_TOP: f32 = 14.0;
-    pub const LINE_TOP: f32 = 38.0;
+    pub const NAME_TOP: f32 = 15.0;
+    pub const LINE_TOP: f32 = 40.0;
     /// The name's and the line's sizes, and the time's.
-    pub const NAME_SIZE: f32 = 14.5;
-    pub const LINE_SIZE: f32 = 13.0;
-    pub const STAMP_SIZE: f32 = 11.5;
+    pub const NAME_SIZE: f32 = 15.5;
+    pub const LINE_SIZE: f32 = 13.5;
+    pub const STAMP_SIZE: f32 = 12.0;
 }
 
 /// The widest a chat row's full-message tooltip grows before it wraps.

@@ -17,11 +17,11 @@ use super::focus::{Stop, TabStop};
 use super::widgets;
 
 /// Width of the rail, on every platform.
-pub const WIDTH: f32 = 52.0;
+pub const WIDTH: f32 = 56.0;
 /// Height of the cell that holds the button bringing the chat list back.
 const CELL: f32 = 48.0;
-/// The lit square behind a destination's icon.
-const PLATE: f32 = 36.0;
+/// The lit circle behind a destination's icon.
+const PLATE: f32 = 38.0;
 /// A destination's icon.
 const ICON: f32 = 20.0;
 /// Our avatar at the foot of the rail.
@@ -343,15 +343,18 @@ fn destination_button(
     let lit = destination.lit(app);
     let mut badge = 0;
     let (icon, stop, label) = match destination {
-        Destination::Chats => (
-            Icon::MessageCircle,
-            Stop::Chats,
-            format!(
-                "{} ({})",
-                gettext(app.locale, "Chats"),
-                super::keys::label("Ctrl+Shift+1")
-            ),
-        ),
+        Destination::Chats => {
+            badge = app.unread_chats(crate::model::ChatFilter::Unread) as u32;
+            (
+                Icon::MessageCircle,
+                Stop::Chats,
+                format!(
+                    "{} ({})",
+                    gettext(app.locale, "Chats"),
+                    super::keys::label("Ctrl+Shift+1")
+                ),
+            )
+        }
         Destination::Calls => (
             Icon::Phone,
             Stop::Calls,
@@ -441,9 +444,11 @@ fn destination_button(
     if ui.is_rect_visible(plate) {
         let hovered = response.hovered() || response.has_focus();
         if lit {
-            widgets::highlight_card(ui, palette, plate, palette.surface_active);
+            ui.painter()
+                .circle_filled(plate.center(), plate.width() / 2.0, palette.surface_active);
         } else if hovered {
-            widgets::highlight_card(ui, palette, plate, palette.surface_hover);
+            ui.painter()
+                .circle_filled(plate.center(), plate.width() / 2.0, palette.surface_hover);
         }
         let tint = if lit || hovered {
             palette.text
