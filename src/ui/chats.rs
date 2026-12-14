@@ -465,7 +465,7 @@ fn header_button_row(app: &mut App, ui: &mut egui::Ui, buttons: &[HeaderButton],
                 };
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
                 let response = response
-                    .on_hover_text(tooltip.as_ref())
+                    .on_hover_text(tooltip.as_str())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .tab_stop(Stop::NewChat);
                 theme::reveal_focus(&response);
