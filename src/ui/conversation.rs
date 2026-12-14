@@ -1591,10 +1591,10 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             Frame::new()
                 .fill(Color32::TRANSPARENT)
                 .inner_margin(Margin {
-                    left: 8,
-                    right: 8,
-                    top: 0,
-                    bottom: 8,
+                    left: 12,
+                    right: 12,
+                    top: 4,
+                    bottom: 12,
                 }),
         )
         .show(ui, |ui| {
@@ -1849,7 +1849,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         if app.composer_tools_open {
                             palette.accent
                         } else {
-                            palette.secondary
+                            palette.text
                         },
                         palette.text,
                         &crate::i18n::gettext(app.locale, "Attach"),
@@ -1865,7 +1865,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         if app.picker.is_some() {
                             palette.accent
                         } else {
-                            palette.secondary
+                            palette.text
                         },
                         palette.text,
                         crate::i18n::gettext(app.locale, "Emoji, GIFs, and stickers").as_ref(),
@@ -2225,7 +2225,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 let (fill, hover, icon) = if ready {
                     (palette.accent, palette.accent_hover, palette.on_accent)
                 } else {
-                    (palette.surface, palette.surface_hover, palette.dim)
+                    (Color32::TRANSPARENT, palette.surface_hover, palette.text)
                 };
                 if review_send.is_none() {
                 last_line(ui, line, |ui| if !ready && app.editing.is_none() {
@@ -2236,7 +2236,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         button_width,
                         fill,
                         hover,
-                        palette.secondary,
+                        palette.text,
                         crate::i18n::gettext(app.locale, "Record a voice message").as_ref(),
                     )
                     .tab_stop(Stop::Send)
@@ -2269,7 +2269,6 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             },
                     );
                 });
-            theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
             if (send_key || send_click)
@@ -2357,25 +2356,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
 }
 
 /// Corner radius of the composer's rounded field.
-const COMPOSER_RADIUS: u8 = 24;
+const COMPOSER_RADIUS: u8 = 26;
 /// Padding around the text of a one-line composer row. The row, and the send
 /// and record button, are one text line plus this; the controls are centred
 /// on it.
-const COMPOSER_PADDING: f32 = 14.0;
+const COMPOSER_PADDING: f32 = 22.0;
 /// Height of the plus and emoji buttons: a row is never shorter, or they
 /// would stretch it and pull the text off its centre.
 const COMPOSER_CONTROL: f32 = 36.0;
 /// Space between the composer's rounded field and the buttons at its ends.
-const COMPOSER_INSET: i8 = 2;
-/// Space between the plus and emoji buttons' hit areas. Each area pads its
-/// 22-point icon by six points a side, so this leaves eight between the
-/// icons, a pair.
-const COMPOSER_PAIR_GAP: f32 = -4.0;
-/// From the emoji button's edge to the text. The plus's glyph leaves more of
-/// its box empty than the round emoji's, so this is wider than the pair's
-/// gap: at it, the text starts as far from the emoji's ink as the emoji
-/// starts from the plus's.
-pub(crate) const COMPOSER_TEXT_GAP: f32 = 6.0;
+const COMPOSER_INSET: i8 = 4;
+/// Space between the plus and emoji buttons' hit areas.
+const COMPOSER_PAIR_GAP: f32 = 2.0;
+/// From the emoji button's edge to the text.
+pub(crate) const COMPOSER_TEXT_GAP: f32 = 10.0;
 /// Width of the plus button: its 22-point icon and `icon_button`'s padding.
 const PLUS_EDGE: f32 = 34.0;
 
