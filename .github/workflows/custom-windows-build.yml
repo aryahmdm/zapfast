@@ -2,7 +2,7 @@ name: Custom Windows Build
 
 on:
   push:
-    branches: [custom-build]
+    branches: ["*-custom", "custom-build"]
   workflow_dispatch:
 
 permissions:
