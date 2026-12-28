@@ -22,9 +22,9 @@ pub const WIDTH: f32 = 56.0;
 /// Height of the cell that holds the button bringing the chat list back.
 const CELL: f32 = 48.0;
 /// The lit circle behind a destination's icon.
-const PLATE: f32 = 38.0;
+const PLATE: f32 = 40.0;
 /// A destination's icon.
-const ICON: f32 = 20.0;
+const ICON: f32 = 24.0;
 /// Our avatar at the foot of the rail.
 const AVATAR: f32 = 32.0;
 /// Room around every plate: above the first, between each and the next, below

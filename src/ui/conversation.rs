@@ -2261,7 +2261,6 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 });
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
-            theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
             if (send_key || send_click)
                 && (!app.composer.trim().is_empty()
                     || (!app.pending.is_empty() && app.editing.is_none()))
