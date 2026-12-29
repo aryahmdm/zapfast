@@ -390,11 +390,16 @@ fn destination_button(
 ) {
     let lit = destination.lit(app);
     let mut badge = 0;
+    let mut dot_badge = false;
     let (icon, stop, label) = match destination {
         Destination::Chats => {
             badge = app.unread_chats(crate::model::ChatFilter::Unread) as u32;
             (
-                Icon::MessageCircle,
+                if lit {
+                    Icon::MessageCircleFill
+                } else {
+                    Icon::MessageCircle
+                },
                 Stop::Chats,
                 format!(
                     "{} ({})",
@@ -404,7 +409,7 @@ fn destination_button(
             )
         }
         Destination::Calls => (
-            Icon::Phone,
+            if lit { Icon::PhoneFill } else { Icon::Phone },
             Stop::Calls,
             format!(
                 "{} ({})",
@@ -412,15 +417,22 @@ fn destination_button(
                 super::keys::label("Ctrl+Shift+2")
             ),
         ),
-        Destination::Updates => (
-            Icon::CircleDashed,
-            Stop::Updates,
-            format!(
-                "{} ({})",
-                gettext(app.locale, "Updates"),
-                super::keys::label("Ctrl+Shift+3")
-            ),
-        ),
+        Destination::Updates => {
+            dot_badge = app.statuses.iter().any(|s| !s.from_me && !s.viewed);
+            (
+                if lit {
+                    Icon::CircleDashedFill
+                } else {
+                    Icon::CircleDashed
+                },
+                Stop::Updates,
+                format!(
+                    "{} ({})",
+                    gettext(app.locale, "Updates"),
+                    super::keys::label("Ctrl+Shift+3")
+                ),
+            )
+        }
         Destination::Communities => {
             badge = app
                 .communities
@@ -428,7 +440,7 @@ fn destination_button(
                 .map(|c| app.community_unread(c))
                 .sum::<usize>() as u32;
             (
-                Icon::Users,
+                if lit { Icon::UsersFill } else { Icon::Users },
                 Stop::Communities,
                 format!(
                     "{} ({})",
@@ -447,7 +459,7 @@ fn destination_button(
             )
         }
         Destination::Starred => (
-            Icon::Star,
+            if lit { Icon::StarFill } else { Icon::Star },
             Stop::Starred,
             gettext(app.locale, "Starred messages").into_owned(),
         ),
@@ -455,7 +467,11 @@ fn destination_button(
             // The count the Archived chip carried: archived chats unread.
             badge = app.archived_unread() as u32;
             (
-                Icon::Archive,
+                if lit {
+                    Icon::ArchiveFill
+                } else {
+                    Icon::Archive
+                },
                 Stop::Archived,
                 gettext(app.locale, "Archived").into_owned(),
             )
@@ -472,7 +488,15 @@ fn destination_button(
             } else {
                 crate::i18n::gettext(app.locale, "Settings (Ctrl+,)")
             };
-            (Icon::Settings, Stop::Settings, super::keys::label(&text))
+            (
+                if lit {
+                    Icon::SettingsFill
+                } else {
+                    Icon::Settings
+                },
+                Stop::Settings,
+                super::keys::label(&text),
+            )
         }
     };
     let (cell, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -509,28 +533,24 @@ fn destination_button(
             1.0
         };
         theme::paint_icon(ui, icon, plate, ICON * scale, tint);
+        let icon_rect = Rect::from_center_size(plate.center(), Vec2::splat(ICON));
+        let rail_ring =
+            (palette.rail().is_opaque() && !palette.vibrant()).then_some(palette.rail());
         if badge > 0 {
-            // Ringed in what lies behind it, mostly the plate when it is
-            // lit. A vibrant window's tint, or a translucent rail, would
-            // paint that colour a second time, so the badge has no ring there.
-            let behind = if lit {
-                palette.surface_active
-            } else if hovered {
-                palette.surface_hover
-            } else {
-                palette.rail()
-            };
-            let ring =
-                (behind.is_opaque() && !(palette.vibrant() && (lit || hovered))).then_some(behind);
-            // Inside the rail however wide the count.
+            // Ringed in the rail background colour (matching Figma's crisp
+            // dark halo on both inactive and active plates).
             let drawn = widgets::icon_badge(
                 ui,
                 palette,
-                Rect::from_center_size(plate.center(), Vec2::splat(ICON)),
+                icon_rect,
                 badge,
-                ring,
+                rail_ring,
                 cell.right() - BADGE_MARGIN,
             );
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(badge_rect_id(destination), drawn));
+        } else if dot_badge {
+            let drawn = widgets::icon_dot_badge(ui, palette, icon_rect, None);
             ui.ctx()
                 .data_mut(|data| data.insert_temp(badge_rect_id(destination), drawn));
         }

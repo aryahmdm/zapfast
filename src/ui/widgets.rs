@@ -593,15 +593,16 @@ fn paint_badge(
     width
 }
 
-/// Height of [`icon_badge`], without its ring.
-pub const ICON_BADGE_HEIGHT: f32 = 14.0;
+/// Height of [`icon_badge`], without its ring (matches Figma 20x20 full badge).
+pub const ICON_BADGE_HEIGHT: f32 = 20.0;
+/// Diameter of [`icon_dot_badge`], without its ring (matches Figma 8x8 mini dot).
+pub const ICON_DOT_BADGE_SIZE: f32 = 8.0;
 /// The ring around [`icon_badge`], in the colour behind it.
 pub const ICON_BADGE_RING: f32 = 1.5;
 
 /// A count on an icon's top-right corner, as a rail destination carries:
-/// smaller than a chat row's badge, so most of the icon shows, and ringed in
-/// `ring`, the colour behind it (no ring where that colour cannot be painted
-/// twice). A wide count ("99+") moves left rather than past `max_right`.
+/// ringed in `ring` (no ring where that colour cannot be painted twice).
+/// A wide count ("99+") moves left rather than past `max_right`.
 /// Returns the badge's rectangle, room for the ring included.
 pub fn icon_badge(
     ui: &Ui,
@@ -613,14 +614,14 @@ pub fn icon_badge(
 ) -> Rect {
     let galley = ui.painter().bidi_layout_no_wrap(
         badge_label(count),
-        theme::semibold(9.0),
+        theme::semibold(10.0),
         palette.on_accent,
     );
     let size = vec2(
         (galley.size().x + 8.0).max(ICON_BADGE_HEIGHT),
         ICON_BADGE_HEIGHT,
     );
-    let mut center = pos2(icon.right(), icon.top() - 1.0);
+    let mut center = pos2(icon.right(), icon.top());
     center.x = center.x.min(max_right - ICON_BADGE_RING - size.x / 2.0);
     let rect = Rect::from_center_size(center, size);
     let outer = rect.expand(ICON_BADGE_RING);
@@ -629,13 +630,29 @@ pub fn icon_badge(
         painter.rect_filled(outer, outer.height() / 2.0, ring);
     }
     painter.rect_filled(rect, rect.height() / 2.0, palette.accent);
-    let top = optical_top(&galley, rect.center().y, 9.0);
+    let top = optical_top(&galley, rect.center().y, 10.0);
     painter.galley(
         pos2(rect.center().x - galley.size().x / 2.0, top),
         galley,
         palette.on_accent,
     );
     outer
+}
+
+/// A small green dot on an icon's top-right corner (e.g. unseen status updates),
+/// matching Figma's 8x8 `Badge=Mini` variant.
+pub fn icon_dot_badge(ui: &Ui, palette: &Palette, icon: Rect, ring: Option<Color32>) -> Rect {
+    let radius = ICON_DOT_BADGE_SIZE / 2.0;
+    let center = pos2(icon.right(), icon.top());
+    let painter = ui.painter();
+    if let Some(ring) = ring {
+        painter.circle_filled(center, radius + ICON_BADGE_RING, ring);
+    }
+    painter.circle_filled(center, radius, palette.accent);
+    Rect::from_center_size(
+        center,
+        Vec2::splat(ICON_DOT_BADGE_SIZE + ICON_BADGE_RING * 2.0),
+    )
 }
 
 /// Bold green "@" without a circle: an unread message mentions us, matching
